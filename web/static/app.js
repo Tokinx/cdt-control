@@ -1573,7 +1573,15 @@ async function refreshDetailView(id) {
     state.detailInstanceCache = { instance: inst, cdt };
 
     $("#detail-title").textContent = inst.name || inst.instance_id;
-    $("#detail-status-slot").innerHTML = statusDotHTML(inst.last_status);
+    $("#detail-status-slot").innerHTML = `
+      <button type="button" class="status-trigger" id="det-status-btn" aria-expanded="false">
+        ${statusDotHTML(inst.last_status)}
+        ${ICONS.chevronDown}
+      </button>
+    `;
+    $("#det-status-btn").addEventListener("click", (e) => {
+      openActionMenu(e.currentTarget, buildInstanceMenuItems(inst, { includeDelete: true }));
+    });
     $("#detail-subtitle").textContent = `${inst.instance_id} · ${inst.region_id} · 上次巡检 ${fmtTime(inst.last_checked_at)}`;
 
     const credLabel = `${inst.account_name || "账号"} (${inst.access_key_masked})`;
@@ -1581,15 +1589,8 @@ async function refreshDetailView(id) {
 
     const quickBox = $("#detail-quick-actions");
     quickBox.innerHTML = `
-      <button type="button" class="btn btn-subtle btn-sm" id="det-actions-btn" aria-expanded="false">
-        <span>操作</span>
-        ${ICONS.chevronDown}
-      </button>
       <button type="button" class="btn btn-subtle btn-sm" id="det-edit">${ICONS.edit}<span>编辑</span></button>
     `;
-    $("#det-actions-btn").addEventListener("click", (e) => {
-      openActionMenu(e.currentTarget, buildInstanceMenuItems(inst, { includeDelete: true }));
-    });
     $("#det-edit").addEventListener("click", () => openInstanceDialog(inst));
 
     renderDetailMetaList(inst, cdt);
