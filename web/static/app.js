@@ -4,6 +4,9 @@ const state = {
   dashboard: null,
   accounts: [],
   activeInstanceId: null,
+  ipMasked: true,
+  detailInstanceCache: null,
+  detailIPOverrides: new Map(),
   detailLogTab: "realtime",
   detailLogLevel: "all",
   detailLogsSeq: 0,
@@ -49,6 +52,8 @@ const ICONS = {
   test: `<svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>`,
   check: `<svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>`,
   chevronDown: `<svg class="icon icon-xs cselect-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>`,
+  eye: `<svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>`,
+  eyeOff: `<svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a18.5 18.5 0 0 1 5.06-5.94M9.9 4.24A10.94 10.94 0 0 1 12 4c6.5 0 10 7 10 7a18.5 18.5 0 0 1-2.16 3.19M2 2l20 20"/></svg>`,
 };
 
 function esc(val) {
@@ -76,6 +81,83 @@ function fmtTime(iso) {
 
 function fmtGB(v) {
   return Number(v || 0).toFixed(2);
+}
+
+function maskSingleIP(raw) {
+  const ip = String(raw ?? "").trim();
+  if (!ip) return "";
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) {
+    const parts = ip.split(".");
+    return `${parts[0]}.${parts[1]}.*.${parts[3]}`;
+  }
+  if (ip.includes(":")) {
+    const parts = ip.split(":");
+    const first = parts[0];
+    let last = parts[parts.length - 1];
+    if (last.includes(".")) {
+      last = maskSingleIP(last);
+    }
+    if (first && last) return `${first}:****:${last}`;
+    if (first) return `${first}:****`;
+    if (last) return `****:${last}`;
+    return "****";
+  }
+  return ip.length <= 4 ? "****" : `${ip.slice(0, 2)}****${ip.slice(-2)}`;
+}
+
+function maskIPList(raw) {
+  const str = String(raw ?? "").trim();
+  if (!str) return "";
+  return str
+    .split(",")
+    .map((part) => maskSingleIP(part))
+    .filter(Boolean)
+    .join(", ");
+}
+
+function formatIP(raw, revealed = !state.ipMasked) {
+  const str = String(raw ?? "").trim();
+  if (!str) return "";
+  return revealed ? str : maskIPList(str);
+}
+
+function isDetailIPRevealed(field) {
+  if (state.detailIPOverrides.has(field)) {
+    return state.detailIPOverrides.get(field);
+  }
+  return !state.ipMasked;
+}
+
+function syncGlobalIPMaskButton() {
+  const btn = $("#btn-toggle-ip-mask");
+  if (!btn) return;
+  const revealed = !state.ipMasked;
+  btn.setAttribute("aria-pressed", String(revealed));
+  btn.setAttribute("aria-label", revealed ? "隐藏完整 IP" : "显示完整 IP");
+  btn.title = revealed ? "已显示完整 IP（点击脱敏）" : "IP 已脱敏（点击显示完整 IP）";
+  const hiddenIcon = $("#ip-mask-icon-hidden");
+  const shownIcon = $("#ip-mask-icon-shown");
+  if (hiddenIcon) hiddenIcon.hidden = revealed;
+  if (shownIcon) shownIcon.hidden = !revealed;
+}
+
+function toggleGlobalIPMask() {
+  state.ipMasked = !state.ipMasked;
+  state.detailIPOverrides.clear();
+  syncGlobalIPMaskButton();
+
+  if (state.dashboard) {
+    renderInstancesTable(state.dashboard.instances || []);
+  }
+  if (state.activeInstanceId && state.detailInstanceCache) {
+    renderDetailMetaList(state.detailInstanceCache.instance, state.detailInstanceCache.cdt);
+  }
+  if ($("#instance-dialog")?.open && !$("#inst-id").value && state.discoveredInstances.length) {
+    const accId = Number(state.selects.instAccount?.getValue() || 0);
+    if (accId) {
+      state.selects.instDiscover.setOptions(buildDiscoverOptions(accId, state.discoveredInstances), true);
+    }
+  }
 }
 
 function showToast(msg, kind = "info") {
@@ -995,6 +1077,10 @@ function openActionConfirmModal({
 function setLoggedOut() {
   state.authenticated = false;
   state.dashboard = null;
+  state.ipMasked = true;
+  state.detailInstanceCache = null;
+  state.detailIPOverrides.clear();
+  syncGlobalIPMaskButton();
   $("#app-shell").hidden = true;
   $("#login-view").hidden = false;
   $("#login-username")?.focus();
@@ -1022,6 +1108,8 @@ function handleHashRoute() {
 
 function showDashboardView(pushHash = true) {
   state.activeInstanceId = null;
+  state.detailInstanceCache = null;
+  state.detailIPOverrides.clear();
   $("#detail-view").hidden = true;
   $("#dashboard-view").hidden = false;
   if (pushHash && location.hash) {
@@ -1151,7 +1239,8 @@ function renderInstancesTable(instances) {
   const rows = instances.map((inst) => {
     const pct = inst.traffic_threshold_gb > 0 ? Math.min(100, (inst.last_traffic_gb / inst.traffic_threshold_gb) * 100) : 0;
     const fillCls = pct >= 100 ? "is-danger" : pct >= 85 ? "is-warn" : "";
-    const ipText = inst.last_public_ip || inst.last_private_ip || "";
+    const rawIP = inst.last_public_ip || inst.last_private_ip || "";
+    const ipText = formatIP(rawIP);
     const subParts = [inst.region_id, ipText].filter(Boolean).join(" · ");
     const schedText = inst.enable_schedule_control
       ? `${inst.schedule_start}–${inst.schedule_stop}`
@@ -1411,6 +1500,10 @@ async function handleInstanceRowAction(action, id) {
 
 /* ==================== 实例详情与日志视图 ==================== */
 async function openInstanceDetail(id, pushHash = true) {
+  if (state.activeInstanceId !== id) {
+    state.detailInstanceCache = null;
+    state.detailIPOverrides.clear();
+  }
   state.activeInstanceId = id;
   if (pushHash) {
     history.pushState(null, "", `#instance/${id}`);
@@ -1420,11 +1513,64 @@ async function openInstanceDetail(id, pushHash = true) {
   await refreshDetailView(id);
 }
 
+function renderDetailIPCell(field, label, rawIP) {
+  const str = String(rawIP ?? "").trim();
+  if (!str) {
+    return `<dd class="mono">--</dd>`;
+  }
+  const revealed = isDetailIPRevealed(field);
+  const displayVal = formatIP(str, revealed);
+  const actionLabel = revealed ? `隐藏完整${label}` : `显示完整${label}`;
+  return `
+    <dd class="mono ip-value-cell">
+      <span>${esc(displayVal)}</span>
+      <button
+        type="button"
+        class="ip-reveal-btn"
+        data-ip-field="${esc(field)}"
+        aria-pressed="${revealed}"
+        aria-label="${esc(actionLabel)}"
+        title="${esc(actionLabel)}"
+      >${revealed ? ICONS.eye : ICONS.eyeOff}</button>
+    </dd>
+  `;
+}
+
+function renderDetailMetaList(inst, cdt) {
+  const credLabel = `${inst.account_name || "账号"} (${inst.access_key_masked})`;
+  const cdtText = cdt
+    ? `境内 ${fmtGB(cdt.domestic_gb)} GB / 境外 ${fmtGB(cdt.overseas_gb)} GB`
+    : `${inst.last_flow_type || "--"} ${fmtGB(inst.last_traffic_gb)} GB`;
+
+  const metaList = $("#detail-meta-list");
+  metaList.innerHTML = `
+    <dt>实例 ID</dt><dd class="mono">${esc(inst.instance_id)}</dd>
+    <dt>地域</dt><dd class="mono">${esc(inst.region_id)}</dd>
+    <dt>所属账号</dt><dd>${esc(credLabel)}</dd>
+    <dt>公网 IP</dt>${renderDetailIPCell("public", "公网 IP", inst.last_public_ip)}
+    <dt>私网 IP</dt>${renderDetailIPCell("private", "私网 IP", inst.last_private_ip)}
+    <dt>规格</dt><dd>${esc(inst.last_spec || "--")}</dd>
+    <dt>系统</dt><dd>${esc(inst.last_os || "--")}</dd>
+    <dt>计费方式</dt><dd>${esc(inst.last_charge_type || "--")}</dd>
+    <dt>账户 CDT</dt><dd class="tabular">${esc(cdtText)}</dd>
+  `;
+
+  for (const btn of $$("[data-ip-field]", metaList)) {
+    btn.addEventListener("click", () => {
+      const field = btn.dataset.ipField;
+      state.detailIPOverrides.set(field, !isDetailIPRevealed(field));
+      renderDetailMetaList(inst, cdt);
+      metaList.querySelector(`[data-ip-field="${field}"]`)?.focus();
+    });
+  }
+}
+
 async function refreshDetailView(id) {
   try {
     const data = await apiFetch(`/api/instances/${id}`);
     const inst = data.instance;
     const cdt = data.cdt;
+    state.detailInstanceCache = { instance: inst, cdt };
 
     $("#detail-title").textContent = inst.name || inst.instance_id;
     $("#detail-status-slot").innerHTML = statusDotHTML(inst.last_status);
@@ -1446,21 +1592,7 @@ async function refreshDetailView(id) {
     });
     $("#det-edit").addEventListener("click", () => openInstanceDialog(inst));
 
-    const cdtText = cdt
-      ? `境内 ${fmtGB(cdt.domestic_gb)} GB / 境外 ${fmtGB(cdt.overseas_gb)} GB`
-      : `${inst.last_flow_type || "--"} ${fmtGB(inst.last_traffic_gb)} GB`;
-
-    $("#detail-meta-list").innerHTML = `
-      <dt>实例 ID</dt><dd class="mono">${esc(inst.instance_id)}</dd>
-      <dt>地域</dt><dd class="mono">${esc(inst.region_id)}</dd>
-      <dt>所属账号</dt><dd>${esc(credLabel)}</dd>
-      <dt>公网 IP</dt><dd class="mono">${esc(inst.last_public_ip || "--")}</dd>
-      <dt>私网 IP</dt><dd class="mono">${esc(inst.last_private_ip || "--")}</dd>
-      <dt>规格</dt><dd>${esc(inst.last_spec || "--")}</dd>
-      <dt>系统</dt><dd>${esc(inst.last_os || "--")}</dd>
-      <dt>计费方式</dt><dd>${esc(inst.last_charge_type || "--")}</dd>
-      <dt>账户 CDT</dt><dd class="tabular">${esc(cdtText)}</dd>
-    `;
+    renderDetailMetaList(inst, cdt);
 
     $("#detail-policy-list").innerHTML = `
       <dt>策略模式</dt><dd>${esc(modeLabel(inst.automation_mode))}</dd>
@@ -1756,6 +1888,30 @@ function onAddInstanceAccountChange(accountId) {
   discoverInstancesForForm(accountId);
 }
 
+function buildDiscoverOptions(accountId, list) {
+  const existingSet = new Set(
+    (state.dashboard?.instances || [])
+      .filter((x) => Number(x.account_id) === Number(accountId))
+      .map((x) => `${x.region_id}:${x.instance_id}`),
+  );
+  const opts = list.map((it) => {
+    const key = `${it.region_id}:${it.instance_id}`;
+    const exists = existingSet.has(key);
+    const rawIP = (it.public_ips || [])[0] || (it.private_ips || [])[0] || "";
+    const ip = formatIP(rawIP);
+    return {
+      value: key,
+      label: it.instance_id,
+      labelMono: true,
+      meta: [it.region_id, ip].filter(Boolean).join(" · "),
+      badge: exists ? "已纳管" : "",
+      disabled: exists,
+    };
+  });
+  opts.push({ value: "__manual__", label: "手动录入", meta: "自行填写地域与实例 ID" });
+  return opts;
+}
+
 async function discoverInstancesForForm(accountId) {
   if (!accountId) return;
   const seq = ++state.discoverSeq;
@@ -1777,11 +1933,6 @@ async function discoverInstancesForForm(accountId) {
 
     const list = res.instances || [];
     state.discoveredInstances = list;
-    const existingSet = new Set(
-      (state.dashboard?.instances || [])
-        .filter((x) => Number(x.account_id) === Number(accountId))
-        .map((x) => `${x.region_id}:${x.instance_id}`),
-    );
 
     if (!list.length) {
       state.selects.instDiscover.setOptions(
@@ -1791,20 +1942,7 @@ async function discoverInstancesForForm(accountId) {
       return;
     }
 
-    const opts = list.map((it) => {
-      const key = `${it.region_id}:${it.instance_id}`;
-      const exists = existingSet.has(key);
-      const ip = (it.public_ips || [])[0] || (it.private_ips || [])[0] || "";
-      return {
-        value: key,
-        label: it.instance_id,
-        labelMono: true,
-        meta: [it.region_id, ip].filter(Boolean).join(" · "),
-        badge: exists ? "已纳管" : "",
-        disabled: exists,
-      };
-    });
-    opts.push({ value: "__manual__", label: "手动录入", meta: "自行填写地域与实例 ID" });
+    const opts = buildDiscoverOptions(accountId, list);
 
     state.selects.instDiscover.setOptions(opts, false);
     const firstAvail = opts.find((o) => !o.disabled && o.value !== "__manual__");
@@ -2061,6 +2199,7 @@ function bindEvents() {
 
   $("#brand-home-btn").addEventListener("click", () => showDashboardView(true));
   $("#btn-back-dashboard").addEventListener("click", () => showDashboardView(true));
+  $("#btn-toggle-ip-mask")?.addEventListener("click", toggleGlobalIPMask);
   $("#btn-logout").addEventListener("click", async () => {
     await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
     setLoggedOut();
@@ -2297,6 +2436,7 @@ async function boot() {
   initCustomSelects();
   initFormValidation();
   bindEvents();
+  syncGlobalIPMaskButton();
 
   setInterval(() => {
     if (state.authenticated && document.visibilityState === "visible") {

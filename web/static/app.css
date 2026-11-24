@@ -954,6 +954,14 @@
   .nav-btn-muted:hover:not(:disabled) {
     color: var(--ink-primary);
   }
+  .nav-btn[aria-pressed="true"] {
+    background: var(--bg-subtle);
+    color: var(--accent);
+  }
+  .nav-btn[aria-pressed="true"]:hover:not(:disabled),
+  .nav-btn[aria-pressed="true"]:focus-visible:not(:disabled) {
+    background: var(--bg-subtle-hover);
+  }
 
   /* 主布局 */
   .page-container {
@@ -1418,6 +1426,37 @@
 
   .meta-dl dd {
     word-break: break-word;
+  }
+
+  .ip-value-cell {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-6);
+    min-inline-size: 0;
+  }
+
+  .ip-reveal-btn {
+    display: inline-grid;
+    place-items: center;
+    inline-size: var(--space-20);
+    block-size: var(--space-20);
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    color: var(--ink-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.12s ease, color 0.12s ease;
+  }
+  .ip-reveal-btn:hover,
+  .ip-reveal-btn:focus-visible {
+    background: var(--bg-subtle);
+    color: var(--ink-primary);
+  }
+  .ip-reveal-btn[aria-pressed="true"] {
+    color: var(--accent);
   }
 
   /* Tabs 与日志 */
