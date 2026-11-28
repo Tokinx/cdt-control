@@ -9,7 +9,7 @@
   - 在独立的「账号管理」页面维护阿里云 AccessKey 或 GCP Service Account JSON 凭证，支持连通性测试与一键发现可用实例，未获取到时支持手动录入。
   - 阿里云按账号统计 CDT 境内/境外月度流量；GCP 按项目统计月度出站流量（基于美国太平洋时间自然月），并在添加/更新账号或实例后立即执行一次巡检。
 - **流量监控与自动熔断**：
-  - 阿里云：自动区分境内（`cn-*` 排除 `cn-hongkong`、`cn-taiwan`）与境外流量，展示分地域明细，支持超限自动关机熔断。
+  - 阿里云：自动区分境内（`cn-*` 排除 `cn-hongkong`、`cn-taiwan`）与境外流量，支持超限自动关机熔断。
   - GCP：支持「同地域共享池（`region`）」与「单实例出站（`instance`）」两种流量口径，自动识别网络层（`STANDARD` / `PREMIUM`）并支持超限关机熔断。
 - **定时控制与手动防护**：
   - 支持跨零点定时开关机窗口（如 `08:00–00:00`、`22:00–06:00`）。
@@ -22,11 +22,57 @@
 
 ## GCP 接入准备
 
-1. **创建 Service Account 并下载 JSON 密钥**，至少授予以下两个 IAM 角色：
-   - `Compute Instance Admin (v1)`（`roles/compute.instanceAdmin.v1`）：用于拉取可用区与实例列表并执行启停操作。
-   - `Monitoring Viewer`（`roles/monitoring.viewer`）：用于查询 `compute.googleapis.com/instance/network/sent_bytes_count` 月度出站流量。
-2. **中国内地服务器部署代理说明**：
-   - GCP 客户端默认读取标准环境变量 `HTTPS_PROXY` / `HTTP_PROXY`（以及 `NO_PROXY`）。若部署在无法直连 `oauth2.googleapis.com`、`compute.googleapis.com`、`monitoring.googleapis.com` 的中国内地环境，请在 `.env` 或 `docker-compose.yml` 中配置 `HTTPS_PROXY`（如 `HTTPS_PROXY=http://127.0.0.1:7890`）。
+### 1. 创建 Service Account 并下载 JSON 密钥
+
+所需最小 IAM 权限：
+- `Compute Instance Admin (v1)`（`roles/compute.instanceAdmin.v1`）：用于拉取可用区与实例列表并执行启停操作。
+- `Monitoring Viewer`（`roles/monitoring.viewer`）：用于查询 `compute.googleapis.com/instance/network/sent_bytes_count` 月度出站流量。
+
+推荐直接在 **Google Cloud Console** 右上角打开 **Cloud Shell**（确认已选中目标项目，或先执行 `gcloud config set project <你的项目ID>`），粘贴运行以下脚本。脚本会自动启用所需 API、创建服务账号并绑定最小权限、放行项目级密钥创建限制，随后生成并自动触发浏览器下载 `gcp-sa-key.json`：
+
+```bash
+PROJECT_ID=$(gcloud config get-value project)
+SA_NAME="cdt-panel"
+SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+
+# 1. 启用 API
+gcloud services enable compute.googleapis.com monitoring.googleapis.com orgpolicy.googleapis.com --project="${PROJECT_ID}"
+
+# 2. 创建服务账号（已存在则跳过）并等待 IAM 同步
+gcloud iam service-accounts create "${SA_NAME}" --display-name="CDT Control Panel" --project="${PROJECT_ID}" 2>/dev/null || true
+sleep 10
+
+# 3. 绑定最小权限角色
+gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${SA_EMAIL}" --role="roles/compute.instanceAdmin.v1" >/dev/null
+gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${SA_EMAIL}" --role="roles/monitoring.viewer" >/dev/null
+
+# 4. 放行当前项目的密钥创建限制（兼容新旧两条约束）
+for POLICY in iam.disableServiceAccountKeyCreation iam.managed.disableServiceAccountKeyCreation; do
+  gcloud org-policies set-policy /dev/stdin <<EOF 2>/dev/null || true
+name: projects/${PROJECT_ID}/policies/${POLICY}
+spec:
+  rules:
+  - enforce: false
+EOF
+done
+
+# 5. 等待策略生效后生成 JSON 并直接下载（避免 cat 复制折行）
+for i in $(seq 12); do
+  if gcloud iam service-accounts keys create ./gcp-sa-key.json --iam-account="${SA_EMAIL}" 2>/dev/null; then
+    cloudshell download ./gcp-sa-key.json
+    echo "完成！请使用下载的 gcp-sa-key.json 在面板中点击「导入 JSON 文件」。"
+    break
+  fi
+  echo "等待策略生效，15秒后重试 ($i/12)..."
+  sleep 15
+done
+```
+
+下载完成后，在面板「账号管理」页面新增账号，云厂商选择 **Google Cloud**，点击「导入 JSON 文件」选择 `gcp-sa-key.json` 即可完成导入。
+
+### 2. 中国内地服务器部署代理说明
+
+GCP 客户端默认读取标准环境变量 `HTTPS_PROXY` / `HTTP_PROXY`（以及 `NO_PROXY`）。若部署在无法直连 `oauth2.googleapis.com`、`compute.googleapis.com`、`monitoring.googleapis.com` 的中国内地环境，请在 `.env` 或 `docker-compose.yml` 中配置 `HTTPS_PROXY`（如 `HTTPS_PROXY=http://127.0.0.1:7890`）。
 
 ## 快速部署（Docker Compose）
 

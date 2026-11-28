@@ -1103,9 +1103,7 @@
   .filter-pills {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-4);
     background: var(--bg-surface);
-    padding: var(--space-4);
   }
 
   .filter-pill {
@@ -1294,53 +1292,6 @@
   }
   .meter-fill.is-warn { background: var(--warn); }
   .meter-fill.is-danger { background: var(--danger); }
-
-  .cdt-foot {
-    padding: 0;
-    border-block-start: none;
-  }
-
-  .region-details {
-    font-size: var(--text-xs);
-    color: var(--ink-muted);
-  }
-
-  .region-details summary {
-    list-style: none;
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-6);
-    cursor: pointer;
-    user-select: none;
-    color: var(--ink-muted);
-  }
-  .region-details summary::-webkit-details-marker {
-    display: none;
-  }
-  .region-details summary:hover {
-    color: var(--ink-primary);
-  }
-  .region-details .chev {
-    transition: transform 0.15s ease;
-  }
-  .region-details[open] .chev {
-    transform: rotate(90deg);
-  }
-
-  .region-chips {
-    margin-block-start: var(--space-8);
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-8);
-  }
-
-  .region-chip {
-    padding: var(--space-4) var(--space-8);
-    border-radius: 0;
-    background: var(--bg-subtle);
-    border: none;
-    font-size: var(--text-xs);
-  }
 
   /* 响应式实例表格（精简视图） */
   .table-wrapper {
@@ -1546,10 +1497,6 @@
     flex-direction: column;
     gap: var(--space-4);
     min-inline-size: 0;
-  }
-
-  .account-traffic-cell .region-details {
-    margin-block-start: var(--space-2);
   }
 
   .meta-item {
@@ -1808,8 +1755,6 @@
     background: var(--bg-subtle);
     border: none;
     border-radius: 0;
-    padding: var(--space-4);
-    gap: var(--space-4);
     flex-shrink: 0;
   }
 
@@ -1819,10 +1764,10 @@
     align-items: center;
     justify-content: center;
     inline-size: 100%;
-    block-size: var(--space-24);
+    block-size: 100%;
     border: none;
     background: transparent;
-    padding: 0 var(--space-8);
+    padding: 0 var(--space-12);
     border-radius: 0;
     font-size: var(--text-sm);
     font-weight: 500;
@@ -1832,8 +1777,10 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    transition: background-color 0.12s ease, color 0.12s ease;
   }
   .tab-btn:hover:not([aria-selected="true"], .is-active) {
+    background: var(--bg-subtle-hover);
     color: var(--ink-primary);
   }
   .tab-btn:focus-visible {
@@ -1842,8 +1789,9 @@
   }
   .tab-btn.is-active,
   .tab-btn[aria-selected="true"] {
-    background: var(--bg-surface);
-    color: var(--ink-primary);
+    background: var(--action-bg);
+    color: var(--action-ink);
+    font-weight: 600;
   }
   @media (forced-colors: active) {
     .tab-btn.is-active::after,

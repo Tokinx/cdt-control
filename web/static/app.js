@@ -81,7 +81,6 @@ function formatFlowTypeLabel(flowType) {
 const ICONS = {
   key: `<svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>`,
   clock: `<svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>`,
-  chevron: `<svg class="icon icon-xs chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>`,
   server: `<svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="3" y="4" width="18" height="7"/><rect x="3" y="13" width="18" height="7"/><line x1="7" y1="7.5" x2="7.01" y2="7.5" stroke-width="2.5"/><line x1="7" y1="16.5" x2="7.01" y2="16.5" stroke-width="2.5"/></svg>`,
   cpu: `<svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="6" y="6" width="12" height="12"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>`,
   shield: `<svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M12 2 4 5v6c0 5.2 3.4 9.8 8 11 4.6-1.2 8-5.8 8-11V5z"/></svg>`,
@@ -1468,10 +1467,6 @@ function renderAccountsTable(accounts, cdtCards, instances) {
       ${acc.enabled && cdt?.last_error ? `<div class="inst-error-hint cell-truncate" title="${esc(cdt.last_error)}">${esc(cdt.last_error)}</div>` : ""}
     `;
 
-    const chipsHTML = details.length
-      ? details.map((d) => `<span class="region-chip mono">${esc(d.business_region_id)} ${fmtGB(d.traffic_gb)}G</span>`).join("")
-      : "";
-
     let trafficHTML;
     if (isGCP) {
       const quotaGB = Number(cdt?.overseas_quota_gb || acc.gcp_quota_gb || 200);
@@ -1508,12 +1503,6 @@ function renderAccountsTable(accounts, cdtCards, instances) {
               </div>
               <div class="meter-track"><div class="meter-fill ${cls}" style="width:${pct.toFixed(1)}%"></div></div>
             </div>
-            ${details.length > 1 ? `
-              <details class="region-details">
-                <summary>${ICONS.chevron}<span>地域明细 (${details.length})</span></summary>
-                <div class="region-chips">${chipsHTML}</div>
-              </details>
-            ` : ""}
           </div>
         `;
       }
@@ -1545,12 +1534,6 @@ function renderAccountsTable(accounts, cdtCards, instances) {
               <div class="meter-track"><div class="meter-fill ${ovsCls}" style="width:${ovsPct.toFixed(1)}%"></div></div>
             </div>
           </div>
-          ${details.length ? `
-            <details class="region-details">
-              <summary>${ICONS.chevron}<span>地域明细 (${details.length})</span></summary>
-              <div class="region-chips">${chipsHTML}</div>
-            </details>
-          ` : ""}
         </div>
       `;
     }
