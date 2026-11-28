@@ -1450,19 +1450,23 @@ function renderAccountsTable(accounts, cdtCards, instances) {
     const credSub = isGCP ? (acc.project_id || acc.access_key_masked) : acc.access_key_masked;
     const credTitle = isGCP && acc.client_email ? `${credSub} (${acc.client_email})` : credSub;
 
-    let statusHTML;
+    let statusDot;
     if (!acc.enabled) {
-      statusHTML = `<span class="status-dot is-stopped">已停用</span>`;
+      statusDot = `<span class="status-dot is-stopped">已停用</span>`;
     } else if (cdt?.last_error) {
-      statusHTML = `
-        <span class="status-dot is-error">巡检异常</span>
-        <div class="inst-error-hint cell-truncate" title="${esc(cdt.last_error)}">${esc(cdt.last_error)}</div>
-      `;
+      statusDot = `<span class="status-dot is-error">巡检异常</span>`;
     } else if (cdt) {
-      statusHTML = `<span class="status-dot is-running">正常</span>`;
+      statusDot = `<span class="status-dot is-running">正常</span>`;
     } else {
-      statusHTML = `<span class="status-dot">待巡检</span>`;
+      statusDot = `<span class="status-dot">待巡检</span>`;
     }
+    const statusHTML = `
+      <button type="button" class="status-trigger" data-acc-status-menu="${acc.id}" aria-expanded="false">
+        ${statusDot}
+        ${ICONS.chevronDown}
+      </button>
+      ${acc.enabled && cdt?.last_error ? `<div class="inst-error-hint cell-truncate" title="${esc(cdt.last_error)}">${esc(cdt.last_error)}</div>` : ""}
+    `;
 
     const chipsHTML = details.length
       ? details.map((d) => `<span class="region-chip mono">${esc(d.business_region_id)} ${fmtGB(d.traffic_gb)}G</span>`).join("")
@@ -1568,9 +1572,7 @@ function renderAccountsTable(accounts, cdtCards, instances) {
         <td data-label="关联实例" class="col-count tabular">${instCount} 台</td>
         <td data-label="操作" class="col-actions">
           <div class="row-actions">
-            <button type="button" class="row-link" data-acc-test="${acc.id}">${ICONS.test}<span>测试</span></button>
             <button type="button" class="row-link" data-acc-edit="${acc.id}">${ICONS.edit}<span>编辑</span></button>
-            <button type="button" class="row-link row-icon-only row-link-danger" data-acc-del="${acc.id}" aria-label="删除账号" title="删除账号">${ICONS.trash}</button>
           </div>
         </td>
       </tr>
@@ -1594,24 +1596,11 @@ function renderAccountsTable(accounts, cdtCards, instances) {
     </div>
   `;
 
-  for (const btn of $$("[data-acc-test]", box)) {
-    btn.addEventListener("click", async () => {
-      btn.disabled = true;
-      try {
-        const r = await apiFetch(`/api/accounts/${btn.dataset.accTest}/test`, { method: "POST" });
-        const acc = state.accounts.find((x) => x.id === Number(btn.dataset.accTest));
-        const isGCP = normalizeProvider(r.provider || acc?.provider) === "gcp";
-        if (isGCP) {
-          const proj = r.project_id || acc?.project_id || acc?.access_key_masked || r.name;
-          showToast(`项目 ${proj} · 已发现 ${r.instance_count ?? 0} 台实例 · 本月出站 ${fmtGB(r.overseas_gb ?? r.total_gb ?? 0)} GB`, "success");
-        } else {
-          showToast(`${r.name}：境内 ${fmtGB(r.domestic_gb)} GB / 境外 ${fmtGB(r.overseas_gb)} GB`, "success");
-        }
-      } catch (err) {
-        showToast(err.message, "error");
-      } finally {
-        btn.disabled = false;
-      }
+  for (const btn of $$("[data-acc-status-menu]", box)) {
+    btn.addEventListener("click", () => {
+      const acc = state.accounts.find((x) => x.id === Number(btn.dataset.accStatusMenu));
+      if (!acc) return;
+      openActionMenu(btn, buildAccountMenuItems(acc));
     });
   }
 
@@ -1621,45 +1610,72 @@ function renderAccountsTable(accounts, cdtCards, instances) {
       if (acc) openAccountDialog(acc);
     });
   }
+}
 
-  for (const btn of $$("[data-acc-del]", box)) {
-    btn.addEventListener("click", async () => {
-      const acc = state.accounts.find((x) => x.id === Number(btn.dataset.accDel));
-      const isGCP = normalizeProvider(acc?.provider) === "gcp";
-      const res = await openActionConfirmModal({
-        title: "确认删除账号",
-        desc: isGCP
-          ? "将从本面板移除该 Google Cloud 账号及加密保存的 Service Account 凭证（若仍有关联实例需先解除）。"
-          : "将从本面板移除该阿里云账号及加密保存的 AccessKey 凭证（若仍有关联实例需先解除）。",
-        summaryRows: acc
-          ? (isGCP
-              ? [
-                  ["账号名称", acc.name],
-                  ["Project ID", acc.project_id || acc.access_key_masked, true],
-                  ["参考配额", `单地域 ${fmtGB(acc.gcp_quota_gb || 200)} GB/月`],
-                ]
-              : [
-                  ["账号名称", acc.name],
-                  ["AccessKey", acc.access_key_masked, true],
-                  ["CDT 配额", `境内 ${fmtGB(acc.domestic_quota_gb)} GB / 境外 ${fmtGB(acc.overseas_quota_gb)} GB`],
-                ])
-          : [["账号 ID", `#${btn.dataset.accDel}`, true]],
-        warningText: isGCP
-          ? "此操作仅清理本面板保存的账号信息，不会影响 Google Cloud 项目或 Service Account 本身；如仍有实例绑定此账号将被拒绝删除。"
-          : "此操作仅清理本面板保存的账号信息，不会影响阿里云账户本身；如仍有实例绑定此账号将被拒绝删除。",
-        confirmLabel: "确认删除",
-        danger: true,
-      });
-      if (!res.confirmed) return;
-      try {
-        await apiFetch(`/api/accounts/${btn.dataset.accDel}`, { method: "DELETE" });
-        showToast("已删除账号", "success");
-        await refreshAll();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
+async function runAccountTest(acc) {
+  try {
+    const r = await apiFetch(`/api/accounts/${acc.id}/test`, { method: "POST" });
+    const isGCP = normalizeProvider(r.provider || acc.provider) === "gcp";
+    if (isGCP) {
+      const proj = r.project_id || acc.project_id || acc.access_key_masked || r.name;
+      showToast(`项目 ${proj} · 已发现 ${r.instance_count ?? 0} 台实例 · 本月出站 ${fmtGB(r.overseas_gb ?? r.total_gb ?? 0)} GB`, "success");
+    } else {
+      showToast(`${r.name}：境内 ${fmtGB(r.domestic_gb)} GB / 境外 ${fmtGB(r.overseas_gb)} GB`, "success");
+    }
+  } catch (err) {
+    showToast(err.message, "error");
   }
+}
+
+async function runAccountDelete(acc) {
+  const isGCP = normalizeProvider(acc.provider) === "gcp";
+  const res = await openActionConfirmModal({
+    title: "确认删除账号",
+    desc: isGCP
+      ? "将从本面板移除该 Google Cloud 账号及加密保存的 Service Account 凭证（若仍有关联实例需先解除）。"
+      : "将从本面板移除该阿里云账号及加密保存的 AccessKey 凭证（若仍有关联实例需先解除）。",
+    summaryRows: isGCP
+      ? [
+          ["账号名称", acc.name],
+          ["Project ID", acc.project_id || acc.access_key_masked, true],
+          ["参考配额", `单地域 ${fmtGB(acc.gcp_quota_gb || 200)} GB/月`],
+        ]
+      : [
+          ["账号名称", acc.name],
+          ["AccessKey", acc.access_key_masked, true],
+          ["CDT 配额", `境内 ${fmtGB(acc.domestic_quota_gb)} GB / 境外 ${fmtGB(acc.overseas_quota_gb)} GB`],
+        ],
+    warningText: isGCP
+      ? "此操作仅清理本面板保存的账号信息，不会影响 Google Cloud 项目或 Service Account 本身；如仍有实例绑定此账号将被拒绝删除。"
+      : "此操作仅清理本面板保存的账号信息，不会影响阿里云账户本身；如仍有实例绑定此账号将被拒绝删除。",
+    confirmLabel: "确认删除",
+    danger: true,
+  });
+  if (!res.confirmed) return;
+  try {
+    await apiFetch(`/api/accounts/${acc.id}`, { method: "DELETE" });
+    showToast("已删除账号", "success");
+    await refreshAll();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+function buildAccountMenuItems(acc) {
+  return [
+    {
+      label: "测试连通",
+      icon: ICONS.test,
+      onClick: () => runAccountTest(acc),
+    },
+    { type: "divider" },
+    {
+      label: "删除账号",
+      icon: ICONS.trash,
+      danger: true,
+      onClick: () => runAccountDelete(acc),
+    },
+  ];
 }
 
 function statusLabelText(status) {

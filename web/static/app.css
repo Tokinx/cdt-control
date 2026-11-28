@@ -962,19 +962,19 @@
     color: var(--ink-primary);
   }
   .topbar-nav-link[aria-current="page"] {
+    background: var(--bg-subtle);
+    color: var(--ink-primary);
+    font-weight: 600;
+  }
+  .topbar-nav-link.is-ancestor {
     background: var(--bg-panel-head);
     color: var(--ink-primary);
     font-weight: 600;
-    box-shadow: inset 0 -2px 0 var(--ink-primary);
-  }
-  .topbar-nav-link.is-ancestor {
-    color: var(--ink-primary);
-    font-weight: 600;
-    box-shadow: inset 0 -2px 0 var(--border-strong);
   }
   @media (forced-colors: active) {
     .topbar-nav-link[aria-current="page"] {
-      border-block-end: 2px solid Highlight;
+      outline: 1px solid Highlight;
+      outline-offset: -1px;
     }
   }
 
@@ -1525,22 +1525,27 @@
   }
 
   .account-traffic-cell {
-    min-inline-size: 260px;
+    min-inline-size: 320px;
     display: flex;
     flex-direction: column;
     gap: var(--space-8);
   }
 
   .account-meter-list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-6);
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-16);
+  }
+
+  .account-meter-list .traffic-meta {
+    gap: var(--space-8);
   }
 
   .account-meter-row {
     display: flex;
     flex-direction: column;
     gap: var(--space-4);
+    min-inline-size: 0;
   }
 
   .account-traffic-cell .region-details {
@@ -1625,6 +1630,11 @@
     .account-traffic-cell {
       min-inline-size: 0;
       margin-block-start: var(--space-4);
+    }
+
+    .account-meter-list {
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: var(--space-12);
     }
 
     .row-actions {
