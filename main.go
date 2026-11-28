@@ -17,6 +17,7 @@ import (
 	"ecs-cdt-panel/internal/config"
 	"ecs-cdt-panel/internal/crypto"
 	"ecs-cdt-panel/internal/db"
+	"ecs-cdt-panel/internal/gcp"
 	"ecs-cdt-panel/internal/notify"
 	"ecs-cdt-panel/internal/scheduler"
 	"ecs-cdt-panel/web"
@@ -63,10 +64,11 @@ func main() {
 	defer stop()
 
 	aliClient := aliyun.NewClient()
+	gcpClient := gcp.NewClient()
 	notifier := notify.NewSender(store)
-	engine := scheduler.NewEngine(store, aliClient, notifier, cfg.DefaultCheckInterval)
+	engine := scheduler.NewEngine(store, aliClient, gcpClient, notifier, cfg.DefaultCheckInterval)
 	authMgr := auth.NewManager(cfg)
-	handler := api.NewServer(ctx, cfg, store, aliClient, notifier, engine, authMgr, staticFS)
+	handler := api.NewServer(ctx, cfg, store, aliClient, gcpClient, notifier, engine, authMgr, staticFS)
 
 	go engine.Start(ctx)
 

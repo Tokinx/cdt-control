@@ -3,13 +3,18 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	"ecs-cdt-panel/internal/aliyun"
@@ -17,6 +22,7 @@ import (
 	"ecs-cdt-panel/internal/config"
 	"ecs-cdt-panel/internal/crypto"
 	"ecs-cdt-panel/internal/db"
+	"ecs-cdt-panel/internal/gcp"
 	"ecs-cdt-panel/internal/notify"
 	"ecs-cdt-panel/internal/scheduler"
 	"ecs-cdt-panel/web"
@@ -48,11 +54,11 @@ func TestAPIWorkflow(t *testing.T) {
 
 	aliClient := aliyun.NewClient()
 	notifier := notify.NewSender(store)
-	engine := scheduler.NewEngine(store, aliClient, notifier, cfg.DefaultCheckInterval)
+	engine := scheduler.NewEngine(store, aliClient, nil, notifier, cfg.DefaultCheckInterval)
 	defer engine.Wait()
 	defer cancel()
 	authMgr := auth.NewManager(cfg)
-	handler := NewServer(ctx, cfg, store, aliClient, notifier, engine, authMgr, staticFS)
+	handler := NewServer(ctx, cfg, store, aliClient, nil, notifier, engine, authMgr, staticFS)
 
 	// 1. Health endpoint works unauthenticated
 	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
@@ -176,11 +182,11 @@ func TestStopInstanceStoppedMode(t *testing.T) {
 	})
 
 	notifier := notify.NewSender(store)
-	engine := scheduler.NewEngine(store, aliClient, notifier, cfg.DefaultCheckInterval)
+	engine := scheduler.NewEngine(store, aliClient, nil, notifier, cfg.DefaultCheckInterval)
 	defer engine.Wait()
 	defer cancel()
 	authMgr := auth.NewManager(cfg)
-	handler := NewServer(ctx, cfg, store, aliClient, notifier, engine, authMgr, staticFS)
+	handler := NewServer(ctx, cfg, store, aliClient, nil, notifier, engine, authMgr, staticFS)
 
 	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"username":"admin","password":"pass1234"}`))
 	loginReq.RemoteAddr = "127.0.0.1:50001"
@@ -289,11 +295,11 @@ func TestAccountDiscoverAllRegions(t *testing.T) {
 	})
 
 	notifier := notify.NewSender(store)
-	engine := scheduler.NewEngine(store, aliClient, notifier, cfg.DefaultCheckInterval)
+	engine := scheduler.NewEngine(store, aliClient, nil, notifier, cfg.DefaultCheckInterval)
 	defer engine.Wait()
 	defer cancel()
 	authMgr := auth.NewManager(cfg)
-	handler := NewServer(ctx, cfg, store, aliClient, notifier, engine, authMgr, staticFS)
+	handler := NewServer(ctx, cfg, store, aliClient, nil, notifier, engine, authMgr, staticFS)
 
 	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"username":"admin","password":"pass1234"}`))
 	loginReq.RemoteAddr = "127.0.0.1:50002"
@@ -357,11 +363,11 @@ func TestClearLogsEndpoints(t *testing.T) {
 
 	aliClient := aliyun.NewClient()
 	notifier := notify.NewSender(store)
-	engine := scheduler.NewEngine(store, aliClient, notifier, cfg.DefaultCheckInterval)
+	engine := scheduler.NewEngine(store, aliClient, nil, notifier, cfg.DefaultCheckInterval)
 	defer engine.Wait()
 	defer cancel()
 	authMgr := auth.NewManager(cfg)
-	handler := NewServer(ctx, cfg, store, aliClient, notifier, engine, authMgr, staticFS)
+	handler := NewServer(ctx, cfg, store, aliClient, nil, notifier, engine, authMgr, staticFS)
 
 	// Unauthenticated clear must be rejected
 	unauthReq := httptest.NewRequest(http.MethodDelete, "/api/logs?scope=all", nil)
@@ -573,10 +579,10 @@ func TestStaticAssetCacheBustingAndHeaders(t *testing.T) {
 
 	aliClient := aliyun.NewClient()
 	notifier := notify.NewSender(store)
-	engine := scheduler.NewEngine(store, aliClient, notifier, cfg.DefaultCheckInterval)
+	engine := scheduler.NewEngine(store, aliClient, nil, notifier, cfg.DefaultCheckInterval)
 	defer engine.Wait()
 	authMgr := auth.NewManager(cfg)
-	handler := NewServer(ctx, cfg, store, aliClient, notifier, engine, authMgr, staticFS)
+	handler := NewServer(ctx, cfg, store, aliClient, nil, notifier, engine, authMgr, staticFS)
 
 	// 1. Index HTML must not be cached and must embed versioned asset URLs.
 	indexReq := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -634,5 +640,354 @@ func TestStaticAssetCacheBustingAndHeaders(t *testing.T) {
 		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
 			t.Fatalf("GET %s expected Cache-Control no-store, got %q", staleURL, cc)
 		}
+	}
+}
+
+func makeTestGCPServiceAccountJSON(t *testing.T, projectID, clientEmail, tokenURI string) string {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal pkcs8: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	payload := map[string]string{
+		"type":           "service_account",
+		"project_id":     projectID,
+		"private_key_id": "api-key-1",
+		"private_key":    string(pemBytes),
+		"client_email":   clientEmail,
+		"token_uri":      tokenURI,
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal sa json: %v", err)
+	}
+	return string(b)
+}
+
+func TestGCPAPIWorkflow(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		denyMonitoring  bool
+		lifecycleCalled []string
+	)
+
+	mockGCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/token":
+			_, _ = w.Write([]byte(`{"access_token":"tok-api","token_type":"Bearer","expires_in":3600}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/projects/proj-api/zones":
+			_, _ = w.Write([]byte(`{
+				"items": [
+					{"name":"asia-east1-b","region":"https://www.googleapis.com/compute/v1/projects/proj-api/regions/asia-east1","status":"UP"},
+					{"name":"us-central1-a","region":"https://www.googleapis.com/compute/v1/projects/proj-api/regions/us-central1","status":"UP"}
+				]
+			}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/projects/proj-api/aggregated/instances":
+			_, _ = w.Write([]byte(`{
+				"items": {
+					"zones/asia-east1-b": {
+						"instances": [{
+							"id": "5500112233",
+							"name": "gcp-tw-1",
+							"zone": "https://www.googleapis.com/compute/v1/projects/proj-api/zones/asia-east1-b",
+							"machineType": "https://www.googleapis.com/compute/v1/projects/proj-api/zones/asia-east1-b/machineTypes/e2-small",
+							"status": "RUNNING",
+							"networkInterfaces": [{"networkIP":"10.140.0.10","accessConfigs":[{"natIP":"34.80.10.10","networkTier":"STANDARD"}]}],
+							"disks": [{"boot":true,"licenses":["https://www.googleapis.com/compute/v1/projects/debian-cloud/global/licenses/debian-12"]}]
+						}]
+					}
+				}
+			}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/projects/proj-api/zones/asia-east1-b/instances/gcp-tw-1":
+			_, _ = w.Write([]byte(`{
+				"id": "5500112233",
+				"name": "gcp-tw-1",
+				"zone": "https://www.googleapis.com/compute/v1/projects/proj-api/zones/asia-east1-b",
+				"machineType": "https://www.googleapis.com/compute/v1/projects/proj-api/zones/asia-east1-b/machineTypes/e2-small",
+				"status": "RUNNING",
+				"networkInterfaces": [{"networkIP":"10.140.0.10","accessConfigs":[{"natIP":"34.80.10.10","networkTier":"STANDARD"}]}],
+				"disks": [{"boot":true,"licenses":["https://www.googleapis.com/compute/v1/projects/debian-cloud/global/licenses/debian-12"]}]
+			}`))
+
+		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/projects/proj-api/zones/asia-east1-b/instances/gcp-tw-1/start":
+			mu.Lock()
+			lifecycleCalled = append(lifecycleCalled, "start")
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"name":"op-start","status":"RUNNING"}`))
+
+		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/projects/proj-api/zones/asia-east1-b/instances/gcp-tw-1/stop":
+			mu.Lock()
+			lifecycleCalled = append(lifecycleCalled, "stop")
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"name":"op-stop","status":"RUNNING"}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/monitoring/v3/projects/proj-api/timeSeries":
+			mu.Lock()
+			deny := denyMonitoring
+			mu.Unlock()
+			if deny {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"monitoring.timeSeries.list denied"}}`))
+				return
+			}
+			// 12 GiB in asia-east1-b
+			_, _ = w.Write([]byte(`{
+				"timeSeries": [{
+					"resource": {"type":"gce_instance","labels":{"instance_id":"5500112233","zone":"asia-east1-b"}},
+					"points": [{"value":{"int64Value":"12884901888"}}]
+				}]
+			}`))
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockGCP.Close()
+
+	dir := t.TempDir()
+	cfg := &config.Config{
+		Port:                 "8080",
+		DataDir:              dir,
+		PanelUsername:        "admin",
+		PanelPassword:        "pass1234",
+		SessionSecret:        "test-session-secret-0123456789abcdef",
+		EncryptionKeyRaw:     "test-enc-key-0123456789abcdef",
+		DefaultCheckInterval: 60,
+	}
+	cipher := crypto.NewCipher(cfg.EncryptionKeyRaw)
+	store, err := db.Open(dir, cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	staticFS, err := web.StaticFS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+
+	aliClient := aliyun.NewClient()
+	gcpClient := gcp.NewClient()
+	gcpClient.SetBaseURLs(mockGCP.URL+"/compute/v1", mockGCP.URL+"/monitoring/v3")
+	notifier := notify.NewSender(store)
+	engine := scheduler.NewEngine(store, aliClient, gcpClient, notifier, cfg.DefaultCheckInterval)
+	defer engine.Wait()
+	defer cancel()
+	authMgr := auth.NewManager(cfg)
+	handler := NewServer(ctx, cfg, store, aliClient, gcpClient, notifier, engine, authMgr, staticFS)
+
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"username":"admin","password":"pass1234"}`))
+	loginReq.RemoteAddr = "127.0.0.1:50009"
+	loginRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login expected 200, got %d", loginRec.Code)
+	}
+	cookie := loginRec.Result().Cookies()[0]
+
+	doJSON := func(method, target string, payload any) *httptest.ResponseRecorder {
+		t.Helper()
+		var bodyReader io.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			bodyReader = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, target, bodyReader)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	saJSON := makeTestGCPServiceAccountJSON(t, "proj-api", "sa@proj-api.iam.gserviceaccount.com", mockGCP.URL+"/token")
+
+	// 1. Test raw credentials (auto-detect GCP)
+	testRec := doJSON(http.MethodPost, "/api/credentials/test", map[string]any{
+		"service_account_json": saJSON,
+	})
+	if testRec.Code != http.StatusOK {
+		t.Fatalf("test GCP credentials expected 200, got %d: %s", testRec.Code, testRec.Body.String())
+	}
+	var testResp struct {
+		OK            bool                `json:"ok"`
+		Provider      string              `json:"provider"`
+		ProjectID     string              `json:"project_id"`
+		TotalGB       float64             `json:"total_gb"`
+		Regions       []gcp.RegionTraffic `json:"regions"`
+		InstanceCount int                 `json:"instance_count"`
+	}
+	if err := json.Unmarshal(testRec.Body.Bytes(), &testResp); err != nil {
+		t.Fatal(err)
+	}
+	if !testResp.OK || testResp.Provider != "gcp" || testResp.ProjectID != "proj-api" || testResp.TotalGB != 12 || testResp.InstanceCount != 1 || len(testResp.Regions) != 1 {
+		t.Fatalf("unexpected credentials test response: %+v", testResp)
+	}
+
+	// 2. Monitoring 403 must distinguish Compute success vs Monitoring permission error
+	mu.Lock()
+	denyMonitoring = true
+	mu.Unlock()
+	denyRec := doJSON(http.MethodPost, "/api/credentials/test", map[string]any{
+		"provider":             "gcp",
+		"service_account_json": saJSON,
+	})
+	if denyRec.Code != http.StatusBadRequest || !strings.Contains(denyRec.Body.String(), "Cloud Monitoring") {
+		t.Fatalf("expected 400 with Cloud Monitoring error, got %d: %s", denyRec.Code, denyRec.Body.String())
+	}
+	mu.Lock()
+	denyMonitoring = false
+	mu.Unlock()
+
+	// 3. Create & update GCP account
+	accRec := doJSON(http.MethodPost, "/api/accounts?defer_check=1", map[string]any{
+		"provider":             "gcp",
+		"name":                 "GCP测试账号",
+		"service_account_json": saJSON,
+		"gcp_quota_gb":         250,
+		"enabled":              true,
+	})
+	if accRec.Code != http.StatusCreated {
+		t.Fatalf("create GCP account expected 201, got %d: %s", accRec.Code, accRec.Body.String())
+	}
+	var accCreated struct {
+		Account db.Account `json:"account"`
+	}
+	_ = json.Unmarshal(accRec.Body.Bytes(), &accCreated)
+	if accCreated.Account.Provider != "gcp" || accCreated.Account.ProjectID != "proj-api" || !accCreated.Account.HasCredentials || accCreated.Account.GCPQuotaGB != 250 {
+		t.Fatalf("unexpected created GCP account: %+v", accCreated.Account)
+	}
+
+	updAccRec := doJSON(http.MethodPut, "/api/accounts/1?defer_check=1", map[string]any{
+		"name":         "GCP主力",
+		"gcp_quota_gb": 300,
+		"enabled":      true,
+	})
+	if updAccRec.Code != http.StatusOK {
+		t.Fatalf("update GCP account expected 200, got %d: %s", updAccRec.Code, updAccRec.Body.String())
+	}
+
+	// 4. Test account endpoint
+	testAccRec := doJSON(http.MethodPost, "/api/accounts/1/test", nil)
+	if testAccRec.Code != http.StatusOK || !strings.Contains(testAccRec.Body.String(), `"provider":"gcp"`) {
+		t.Fatalf("test GCP account expected 200, got %d: %s", testAccRec.Code, testAccRec.Body.String())
+	}
+
+	// 5. List zones via /regions
+	regRec := doJSON(http.MethodGet, "/api/accounts/1/regions", nil)
+	if regRec.Code != http.StatusOK || !strings.Contains(regRec.Body.String(), `"region_id":"asia-east1-b"`) {
+		t.Fatalf("GCP regions expected zones, got %d: %s", regRec.Code, regRec.Body.String())
+	}
+
+	// 6. Discover instances
+	discRec := doJSON(http.MethodGet, "/api/accounts/1/discover", nil)
+	if discRec.Code != http.StatusOK {
+		t.Fatalf("discover GCP expected 200, got %d: %s", discRec.Code, discRec.Body.String())
+	}
+	var discResp struct {
+		Provider  string                  `json:"provider"`
+		Instances []discoveredGCPInstance `json:"instances"`
+	}
+	if err := json.Unmarshal(discRec.Body.Bytes(), &discResp); err != nil {
+		t.Fatal(err)
+	}
+	if discResp.Provider != "gcp" || len(discResp.Instances) != 1 {
+		t.Fatalf("unexpected GCP discover response: %+v", discResp)
+	}
+	d := discResp.Instances[0]
+	if d.InstanceID != "gcp-tw-1" || d.Zone != "asia-east1-b" || d.RegionID != "asia-east1" ||
+		d.CloudNumericID != "5500112233" || d.NetworkTier != "STANDARD" || d.CPU != 2 || d.MemoryMB != 2048 {
+		t.Fatalf("unexpected discovered GCP instance fields: %+v", d)
+	}
+
+	// 7. Test credentials with account_id + zone + instance_id
+	instTestRec := doJSON(http.MethodPost, "/api/credentials/test", map[string]any{
+		"account_id":  1,
+		"zone":        "asia-east1-b",
+		"instance_id": "gcp-tw-1",
+	})
+	if instTestRec.Code != http.StatusOK || !strings.Contains(instTestRec.Body.String(), `"cloud_numeric_id":"5500112233"`) {
+		t.Fatalf("test GCP instance expected 200 with instance details, got %d: %s", instTestRec.Code, instTestRec.Body.String())
+	}
+
+	// 8. Create & update GCP instance
+	instRec := doJSON(http.MethodPost, "/api/instances?defer_check=1", map[string]any{
+		"name":                 "TW-Node",
+		"account_id":           1,
+		"zone":                 "asia-east1-b",
+		"instance_id":          "gcp-tw-1",
+		"network_tier":         "STANDARD",
+		"traffic_scope":        "instance",
+		"cloud_numeric_id":     "5500112233",
+		"traffic_threshold_gb": 180,
+		"automation_mode":      "paused",
+		"enabled":              true,
+	})
+	if instRec.Code != http.StatusCreated {
+		t.Fatalf("create GCP instance expected 201, got %d: %s", instRec.Code, instRec.Body.String())
+	}
+
+	updInstRec := doJSON(http.MethodPut, "/api/instances/1?defer_check=1", map[string]any{
+		"name":                 "TW-Node",
+		"account_id":           1,
+		"zone":                 "asia-east1-b",
+		"instance_id":          "gcp-tw-1",
+		"network_tier":         "STANDARD",
+		"traffic_scope":        "region",
+		"cloud_numeric_id":     "5500112233",
+		"traffic_threshold_gb": 180,
+		"automation_mode":      "paused",
+		"enabled":              true,
+	})
+	if updInstRec.Code != http.StatusOK || !strings.Contains(updInstRec.Body.String(), `"traffic_scope":"region"`) {
+		t.Fatalf("update GCP instance expected 200, got %d: %s", updInstRec.Code, updInstRec.Body.String())
+	}
+
+	// 9. Manual start & stop
+	startRec := doJSON(http.MethodPost, "/api/instances/1/start", nil)
+	if startRec.Code != http.StatusOK || !strings.Contains(startRec.Body.String(), `"status":"Starting"`) {
+		t.Fatalf("start GCP instance expected 200 Starting, got %d: %s", startRec.Code, startRec.Body.String())
+	}
+	stopRec := doJSON(http.MethodPost, "/api/instances/1/stop", map[string]any{"pause_automation": true})
+	if stopRec.Code != http.StatusOK || !strings.Contains(stopRec.Body.String(), `"status":"Stopping"`) {
+		t.Fatalf("stop GCP instance expected 200 Stopping, got %d: %s", stopRec.Code, stopRec.Body.String())
+	}
+	mu.Lock()
+	called := append([]string(nil), lifecycleCalled...)
+	mu.Unlock()
+	if len(called) != 2 || called[0] != "start" || called[1] != "stop" {
+		t.Fatalf("expected GCP start then stop calls, got %v", called)
+	}
+
+	// 10. Sync scheduler & verify dashboard payload
+	trigRec := doJSON(http.MethodPost, "/api/scheduler/trigger?sync=1", nil)
+	if trigRec.Code != http.StatusOK {
+		t.Fatalf("trigger sync expected 200, got %d: %s", trigRec.Code, trigRec.Body.String())
+	}
+	dashRec := doJSON(http.MethodGet, "/api/dashboard", nil)
+	if dashRec.Code != http.StatusOK {
+		t.Fatalf("dashboard expected 200, got %d", dashRec.Code)
+	}
+	var dash struct {
+		CDTCards  []db.CDTLatest `json:"cdt_cards"`
+		Instances []db.Instance  `json:"instances"`
+	}
+	if err := json.Unmarshal(dashRec.Body.Bytes(), &dash); err != nil {
+		t.Fatal(err)
+	}
+	if len(dash.CDTCards) != 1 || dash.CDTCards[0].Provider != "gcp" || dash.CDTCards[0].OverseasGB != 12 || dash.CDTCards[0].OverseasQuotaGB != 300 {
+		t.Fatalf("unexpected dashboard GCP cdt_cards: %+v", dash.CDTCards)
+	}
+	if len(dash.Instances) != 1 || dash.Instances[0].Provider != "gcp" || dash.Instances[0].LastStatus != "Running" || dash.Instances[0].LastTrafficGB != 12 {
+		t.Fatalf("unexpected dashboard GCP instances: %+v", dash.Instances)
 	}
 }

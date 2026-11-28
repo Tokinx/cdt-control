@@ -12,6 +12,7 @@ import (
 	"ecs-cdt-panel/internal/aliyun"
 	"ecs-cdt-panel/internal/crypto"
 	"ecs-cdt-panel/internal/db"
+	"ecs-cdt-panel/internal/gcp"
 	"ecs-cdt-panel/internal/notify"
 )
 
@@ -38,10 +39,11 @@ type RuntimeStatus struct {
 	ServerTime      string `json:"server_time"`
 }
 
-// Engine executes periodic minute-aligned CDT traffic and ECS policy checks.
+// Engine executes periodic minute-aligned CDT/GCP traffic and instance policy checks.
 type Engine struct {
 	store       *db.Store
 	ali         *aliyun.Client
+	gcp         *gcp.Client
 	notifier    *notify.Sender
 	defaultIntv int
 
@@ -63,10 +65,14 @@ type Engine struct {
 }
 
 // NewEngine creates a scheduler engine.
-func NewEngine(store *db.Store, ali *aliyun.Client, notifier *notify.Sender, defaultInterval int) *Engine {
+func NewEngine(store *db.Store, ali *aliyun.Client, gcpClient *gcp.Client, notifier *notify.Sender, defaultInterval int) *Engine {
+	if gcpClient == nil {
+		gcpClient = gcp.NewClient()
+	}
 	return &Engine{
 		store:       store,
 		ali:         ali,
+		gcp:         gcpClient,
 		notifier:    notifier,
 		defaultIntv: defaultInterval,
 		wakeCh:      make(chan struct{}, 1),
@@ -300,10 +306,24 @@ func (e *Engine) recordAudit(ctx context.Context, inst *db.Instance, level, even
 
 type credTarget struct {
 	Fingerprint     string
+	Provider        string
 	Creds           aliyun.Credentials
+	GCPKey          gcp.ServiceAccountKey
 	Label           string
 	DomesticQuotaGB float64
 	OverseasQuotaGB float64
+	GCPQuotaGB      float64
+}
+
+func toGCPKey(c db.GCPCredentials) gcp.ServiceAccountKey {
+	return gcp.ServiceAccountKey{
+		Type:         "service_account",
+		ProjectID:    c.ProjectID,
+		PrivateKeyID: c.PrivateKeyID,
+		PrivateKey:   c.PrivateKey,
+		ClientEmail:  c.ClientEmail,
+		TokenURI:     c.TokenURI,
+	}
 }
 
 func (e *Engine) runOnce(ctx context.Context) {
@@ -348,8 +368,24 @@ func (e *Engine) executeCycle(ctx context.Context) {
 
 	// Build deduplicated credential map across enabled accounts and enabled instances.
 	credMap := make(map[string]*credTarget)
+	accMap := make(map[int64]db.Account, len(accounts))
 	for _, acc := range accounts {
+		accMap[acc.ID] = acc
 		if !acc.Enabled {
+			continue
+		}
+		if acc.Provider == db.ProviderGCP {
+			creds, _, err := e.store.GetAccountGCPCredentials(acc.ID)
+			if err != nil {
+				continue
+			}
+			credMap[acc.KeyFingerprint] = &credTarget{
+				Fingerprint: acc.KeyFingerprint,
+				Provider:    db.ProviderGCP,
+				GCPKey:      toGCPKey(creds),
+				Label:       acc.Name,
+				GCPQuotaGB:  acc.GCPQuotaGB,
+			}
 			continue
 		}
 		creds, _, err := e.store.GetAccountCredentials(acc.ID)
@@ -358,6 +394,7 @@ func (e *Engine) executeCycle(ctx context.Context) {
 		}
 		credMap[acc.KeyFingerprint] = &credTarget{
 			Fingerprint:     acc.KeyFingerprint,
+			Provider:        db.ProviderAliyun,
 			Creds:           creds,
 			Label:           acc.Name,
 			DomesticQuotaGB: acc.DomesticQuotaGB,
@@ -366,15 +403,54 @@ func (e *Engine) executeCycle(ctx context.Context) {
 	}
 
 	instCreds := make(map[int64]aliyun.Credentials)
+	instGCPKeys := make(map[int64]gcp.ServiceAccountKey)
 	for _, inst := range instances {
 		if !inst.Enabled {
 			continue
 		}
+		if inst.Provider == db.ProviderGCP {
+			creds, err := e.store.ResolveInstanceGCPCredentials(&inst)
+			if err != nil {
+				e.recordErrorOnce(ctx, &inst, fmt.Sprintf("cred:%d", inst.ID), "解析凭证失败: "+err.Error())
+				continue
+			}
+			e.clearError(fmt.Sprintf("cred:%d", inst.ID))
+			key := toGCPKey(creds)
+			instGCPKeys[inst.ID] = key
+			fp := inst.KeyFingerprint
+			if _, exists := credMap[fp]; !exists {
+				label := inst.Name
+				if label == "" {
+					label = inst.InstanceID
+				}
+				quotaGB := 200.0
+				if inst.AccountID != nil {
+					if acc, ok := accMap[*inst.AccountID]; ok {
+						if acc.Name != "" {
+							label = acc.Name
+						}
+						if acc.GCPQuotaGB > 0 {
+							quotaGB = acc.GCPQuotaGB
+						}
+					}
+				}
+				credMap[fp] = &credTarget{
+					Fingerprint: fp,
+					Provider:    db.ProviderGCP,
+					GCPKey:      key,
+					Label:       label,
+					GCPQuotaGB:  quotaGB,
+				}
+			}
+			continue
+		}
+
 		creds, err := e.store.ResolveInstanceCredentials(&inst)
 		if err != nil {
 			e.recordErrorOnce(ctx, &inst, fmt.Sprintf("cred:%d", inst.ID), "解析凭证失败: "+err.Error())
 			continue
 		}
+		e.clearError(fmt.Sprintf("cred:%d", inst.ID))
 		instCreds[inst.ID] = creds
 		fp := inst.KeyFingerprint
 		if _, exists := credMap[fp]; !exists {
@@ -384,6 +460,7 @@ func (e *Engine) executeCycle(ctx context.Context) {
 			}
 			credMap[fp] = &credTarget{
 				Fingerprint:     fp,
+				Provider:        db.ProviderAliyun,
 				Creds:           creds,
 				Label:           "独立凭证 · " + label,
 				DomesticQuotaGB: 20,
@@ -392,9 +469,11 @@ func (e *Engine) executeCycle(ctx context.Context) {
 		}
 	}
 
-	// 1. Fetch CDT traffic once per unique AccessKey.
+	// 1. Fetch monthly traffic once per unique credential.
 	cdtResults := make(map[string]*aliyun.CDTSummary, len(credMap))
 	cdtErrors := make(map[string]error, len(credMap))
+	gcpEgressResults := make(map[string]*gcp.EgressSummary, len(credMap))
+	gcpEgressErrors := make(map[string]error, len(credMap))
 	existingLatest, _ := e.store.ListCDTLatest()
 	prevLatestMap := make(map[string]db.CDTLatest, len(existingLatest))
 	for _, item := range existingLatest {
@@ -403,11 +482,56 @@ func (e *Engine) executeCycle(ctx context.Context) {
 
 	now := time.Now()
 	for fp, target := range credMap {
+		if target.Provider == db.ProviderGCP {
+			summary, err := e.gcp.FetchMonthlyEgress(ctx, target.GCPKey, now, false)
+			if err != nil {
+				gcpEgressErrors[fp] = err
+				prev := prevLatestMap[fp]
+				prev.KeyFingerprint = fp
+				prev.Provider = db.ProviderGCP
+				prev.AccessKeyMasked = target.GCPKey.ProjectID
+				prev.Label = target.Label
+				prev.OverseasQuotaGB = target.GCPQuotaGB
+				prev.LastError = err.Error()
+				prev.UpdatedAt = now.Format(time.RFC3339)
+				_ = e.store.UpsertCDTLatest(prev)
+				e.recordErrorOnce(ctx, nil, "cdt:"+fp, fmt.Sprintf("[%s] 查询 GCP 出站流量失败: %v", target.Label, err))
+				continue
+			}
+
+			e.clearError("cdt:" + fp)
+			gcpEgressResults[fp] = summary
+			details := make([]aliyun.RegionTraffic, 0, len(summary.Regions))
+			for _, r := range summary.Regions {
+				details = append(details, aliyun.RegionTraffic{
+					BusinessRegionID: r.Region,
+					TrafficBytes:     r.TrafficBytes,
+					TrafficGB:        r.TrafficGB,
+					IsDomestic:       false,
+				})
+			}
+			_ = e.store.UpsertCDTLatest(db.CDTLatest{
+				KeyFingerprint:  fp,
+				Provider:        db.ProviderGCP,
+				AccessKeyMasked: target.GCPKey.ProjectID,
+				Label:           target.Label,
+				OverseasBytes:   summary.TotalBytes,
+				OverseasGB:      summary.TotalGB,
+				OverseasQuotaGB: target.GCPQuotaGB,
+				Details:         details,
+				LastError:       "",
+				UpdatedAt:       now.Format(time.RFC3339),
+			})
+			_ = e.store.InsertTrafficSnapshotIfNeeded(fp, 0, summary.TotalGB, now, 5*time.Minute)
+			continue
+		}
+
 		summary, err := e.ali.ListCdtInternetTraffic(ctx, target.Creds)
 		if err != nil {
 			cdtErrors[fp] = err
 			prev := prevLatestMap[fp]
 			prev.KeyFingerprint = fp
+			prev.Provider = db.ProviderAliyun
 			prev.AccessKeyMasked = crypto.MaskSecret(target.Creds.AccessKeyID)
 			prev.Label = target.Label
 			prev.DomesticQuotaGB = target.DomesticQuotaGB
@@ -423,6 +547,7 @@ func (e *Engine) executeCycle(ctx context.Context) {
 		cdtResults[fp] = summary
 		_ = e.store.UpsertCDTLatest(db.CDTLatest{
 			KeyFingerprint:  fp,
+			Provider:        db.ProviderAliyun,
 			AccessKeyMasked: crypto.MaskSecret(target.Creds.AccessKeyID),
 			Label:           target.Label,
 			DomesticBytes:   summary.DomesticBytes,
@@ -438,14 +563,22 @@ func (e *Engine) executeCycle(ctx context.Context) {
 		_ = e.store.InsertTrafficSnapshotIfNeeded(fp, summary.DomesticGB, summary.OverseasGB, now, 5*time.Minute)
 	}
 
-	// 2. Group enabled instances by (key_fingerprint, region_id) for batched DescribeInstances.
+	// 2a. Group enabled Aliyun instances by (key_fingerprint, region_id) for batched DescribeInstances.
 	type batchKey struct {
 		fp     string
 		region string
 	}
 	batches := make(map[batchKey][]db.Instance)
+	gcpBatches := make(map[string][]db.Instance)
 	for _, inst := range instances {
 		if !inst.Enabled {
+			continue
+		}
+		if inst.Provider == db.ProviderGCP {
+			if _, ok := instGCPKeys[inst.ID]; !ok {
+				continue
+			}
+			gcpBatches[inst.KeyFingerprint] = append(gcpBatches[inst.KeyFingerprint], inst)
 			continue
 		}
 		if _, ok := instCreds[inst.ID]; !ok {
@@ -494,6 +627,46 @@ func (e *Engine) executeCycle(ctx context.Context) {
 		for i := range group {
 			inst := group[i]
 			e.evaluateInstance(ctx, &inst, creds, byID, summary, cdtErr, now)
+		}
+	}
+
+	// 2b. Group enabled GCP instances by key_fingerprint (1 AggregatedListInstances call per project).
+	for fp, group := range gcpBatches {
+		key := instGCPKeys[group[0].ID]
+		gcpList, err := e.gcp.AggregatedListInstances(ctx, key)
+		if err != nil {
+			for i := range group {
+				inst := group[i]
+				_ = e.store.UpdateInstanceTelemetry(inst.ID, db.InstanceTelemetryUpdate{
+					Status:         inst.LastStatus,
+					PublicIP:       inst.LastPublicIP,
+					PrivateIP:      inst.LastPrivateIP,
+					Spec:           inst.LastSpec,
+					OS:             inst.LastOS,
+					ChargeType:     inst.LastChargeType,
+					TrafficGB:      inst.LastTrafficGB,
+					FlowType:       inst.LastFlowType,
+					CheckedAt:      now.Format(time.RFC3339),
+					LastError:      "查询实例失败: " + err.Error(),
+					NetworkTier:    inst.NetworkTier,
+					CloudNumericID: inst.CloudNumericID,
+				})
+				e.recordErrorOnce(ctx, &inst, fmt.Sprintf("gcp:%d", inst.ID), fmt.Sprintf("查询 GCP 实例 %s(%s) 失败: %v", inst.InstanceID, inst.Zone, err))
+			}
+			continue
+		}
+
+		byZoneName := make(map[string]gcp.InstanceInfo, len(gcpList))
+		for _, info := range gcpList {
+			byZoneName[info.Zone+"/"+info.Name] = info
+		}
+
+		egressSummary := gcpEgressResults[fp]
+		egressErr := gcpEgressErrors[fp]
+
+		for i := range group {
+			inst := group[i]
+			e.evaluateGCPInstance(ctx, &inst, key, byZoneName, egressSummary, egressErr, now)
 		}
 	}
 
@@ -683,6 +856,227 @@ func (e *Engine) evaluateInstance(
 		})
 	} else {
 		e.pushRingLog(inst.ID, inst.InstanceID, inst.RegionID, "info", "check",
+			fmt.Sprintf("计划停机窗内保持关机 (%s) · %s流量 %.2f/%.2f GB", info.Status, flowType, trafficGB, inst.TrafficThresholdGB))
+	}
+}
+
+func gcpFlowTypeLabel(tier string) string {
+	switch strings.ToUpper(strings.TrimSpace(tier)) {
+	case "STANDARD":
+		return "GCP 标准层·区域"
+	case "PREMIUM":
+		return "GCP 高级层·区域"
+	default:
+		return "GCP 区域出站"
+	}
+}
+
+func (e *Engine) evaluateGCPInstance(
+	ctx context.Context,
+	inst *db.Instance,
+	key gcp.ServiceAccountKey,
+	byZoneName map[string]gcp.InstanceInfo,
+	egressSummary *gcp.EgressSummary,
+	egressErr error,
+	now time.Time,
+) {
+	zone := strings.TrimSpace(inst.Zone)
+	if zone == "" {
+		zone = strings.TrimSpace(inst.RegionID)
+	}
+	region := strings.TrimSpace(inst.RegionID)
+	if region == "" {
+		region = gcp.RegionFromZone(zone)
+	}
+
+	info, found := byZoneName[zone+"/"+inst.InstanceID]
+	if !found {
+		msg := fmt.Sprintf("未在可用区 %s 找到 GCP 实例 %s（可能已删除或名称/凭证不匹配）", zone, inst.InstanceID)
+		_ = e.store.UpdateInstanceTelemetry(inst.ID, db.InstanceTelemetryUpdate{
+			Status:         "NotFound",
+			PublicIP:       inst.LastPublicIP,
+			PrivateIP:      inst.LastPrivateIP,
+			Spec:           inst.LastSpec,
+			OS:             inst.LastOS,
+			ChargeType:     inst.LastChargeType,
+			TrafficGB:      inst.LastTrafficGB,
+			FlowType:       inst.LastFlowType,
+			CheckedAt:      now.Format(time.RFC3339),
+			LastError:      msg,
+			NetworkTier:    inst.NetworkTier,
+			CloudNumericID: inst.CloudNumericID,
+		})
+		e.recordErrorOnce(ctx, inst, fmt.Sprintf("notfound:%d", inst.ID), msg)
+		return
+	}
+
+	e.clearError(fmt.Sprintf("gcp:%d", inst.ID))
+	e.clearError(fmt.Sprintf("notfound:%d", inst.ID))
+
+	numericID := strings.TrimSpace(info.NumericID)
+	if numericID == "" {
+		numericID = strings.TrimSpace(inst.CloudNumericID)
+	}
+	tier := strings.TrimSpace(info.NetworkTier)
+	if tier == "" {
+		tier = strings.TrimSpace(inst.NetworkTier)
+	}
+
+	const bytesPerGiB = 1024 * 1024 * 1024
+	trafficGB := inst.LastTrafficGB
+	var flowType string
+	if inst.TrafficScope == "instance" {
+		flowType = "GCP 单机出站"
+		if egressSummary != nil && numericID != "" {
+			trafficGB = float64(egressSummary.ByInstanceBytes[numericID]) / bytesPerGiB
+		}
+	} else {
+		flowType = gcpFlowTypeLabel(tier)
+		if egressSummary != nil && region != "" {
+			trafficGB = float64(egressSummary.ByRegionBytes[region]) / bytesPerGiB
+		}
+	}
+
+	spec := info.MachineType
+	if info.CPU > 0 {
+		spec = fmt.Sprintf("%dC%.1fG · %s", info.CPU, float64(info.MemoryMB)/1024.0, info.MachineType)
+	}
+
+	lastErr := ""
+	if egressErr != nil {
+		lastErr = "GCP 流量查询异常: " + egressErr.Error()
+	}
+
+	_ = e.store.UpdateInstanceTelemetry(inst.ID, db.InstanceTelemetryUpdate{
+		Status:         info.Status,
+		PublicIP:       strings.Join(info.PublicIPs, ", "),
+		PrivateIP:      strings.Join(info.PrivateIPs, ", "),
+		Spec:           spec,
+		OS:             info.OSName,
+		ChargeType:     inst.LastChargeType,
+		TrafficGB:      trafficGB,
+		FlowType:       flowType,
+		CheckedAt:      now.Format(time.RFC3339),
+		LastError:      lastErr,
+		NetworkTier:    tier,
+		CloudNumericID: numericID,
+	})
+
+	if egressErr != nil || egressSummary == nil {
+		e.pushRingLog(inst.ID, inst.InstanceID, region, "warn", "check", "GCP 流量查询失败，本轮跳过自动启停策略")
+		return
+	}
+
+	if inst.AutomationMode == "paused" {
+		e.pushRingLog(inst.ID, inst.InstanceID, region, "info", "check",
+			fmt.Sprintf("仅监控流量 · 状态 %s · %s流量 %.2f/%.2f GB", info.Status, flowType, trafficGB, inst.TrafficThresholdGB))
+		return
+	}
+
+	if info.Status == "Starting" || info.Status == "Stopping" || info.Status == "Repairing" {
+		e.pushRingLog(inst.ID, inst.InstanceID, region, "info", "check",
+			fmt.Sprintf("实例处于过渡态 %s，等待稳定后操作", info.Status))
+		return
+	}
+
+	// 1. Traffic threshold circuit breaker.
+	if inst.TrafficThresholdGB > 0 && trafficGB >= inst.TrafficThresholdGB {
+		if info.Status == "Running" {
+			if err := e.gcp.StopInstance(ctx, key, zone, inst.InstanceID); err != nil {
+				e.recordErrorOnce(ctx, inst, fmt.Sprintf("stop:%d", inst.ID), fmt.Sprintf("流量超限自动关机失败: %v", err))
+				return
+			}
+			e.clearError(fmt.Sprintf("stop:%d", inst.ID))
+			msg := fmt.Sprintf(
+				"GCP 实例 %s(%s) %s流量 %.2f GB ≥ 阈值 %.2f GB，已触发熔断关机",
+				inst.InstanceID, zone, flowType, trafficGB, inst.TrafficThresholdGB,
+			)
+			e.recordAudit(ctx, inst, "action", "fuse", msg, false)
+			_ = e.notifier.Dispatch(ctx, notify.Event{
+				Type:       "fuse",
+				Title:      fmt.Sprintf("GCP 流量熔断关机 · %s", region),
+				Body:       msg,
+				InstanceID: inst.InstanceID,
+				RegionID:   region,
+				FlowType:   flowType,
+				TrafficGB:  trafficGB,
+				LimitGB:    inst.TrafficThresholdGB,
+			})
+			fusedMonth := gcp.PacificMonthStart(now).Format("2006-01")
+			_ = e.store.MarkInstanceMonthFlags(inst.ID, inst.WarnedMonth, fusedMonth)
+		} else {
+			e.pushRingLog(inst.ID, inst.InstanceID, region, "warn", "check",
+				fmt.Sprintf("%s流量 %.2f ≥ %.2f GB，保持关机 (%s)", flowType, trafficGB, inst.TrafficThresholdGB, info.Status))
+		}
+		return
+	}
+
+	// 2. Normal traffic zone.
+	if inst.AutomationMode == "fuse_only" {
+		e.pushRingLog(inst.ID, inst.InstanceID, region, "info", "check",
+			fmt.Sprintf("仅超限关机 · 状态 %s · %s流量 %.2f/%.2f GB", info.Status, flowType, trafficGB, inst.TrafficThresholdGB))
+		return
+	}
+
+	within, err := IsWithinSchedule(now, inst.EnableScheduleControl, inst.ScheduleStart, inst.ScheduleStop)
+	if err != nil {
+		e.recordErrorOnce(ctx, inst, fmt.Sprintf("sched:%d", inst.ID), "定时配置无效: "+err.Error())
+		return
+	}
+
+	if within {
+		if info.Status == "Stopped" {
+			if err := e.gcp.StartInstance(ctx, key, zone, inst.InstanceID); err != nil {
+				e.recordErrorOnce(ctx, inst, fmt.Sprintf("start:%d", inst.ID), fmt.Sprintf("自动开机失败: %v", err))
+				return
+			}
+			e.clearError(fmt.Sprintf("start:%d", inst.ID))
+			msg := fmt.Sprintf(
+				"GCP 实例 %s(%s) 开机完成，当前%s流量: %.2f/%.2f GB",
+				inst.InstanceID, zone, flowType, trafficGB, inst.TrafficThresholdGB,
+			)
+			e.recordAudit(ctx, inst, "action", "start", msg, false)
+			_ = e.notifier.Dispatch(ctx, notify.Event{
+				Type:       "start",
+				Title:      fmt.Sprintf("GCP 自动开机 · %s", region),
+				Body:       msg,
+				InstanceID: inst.InstanceID,
+				RegionID:   region,
+				FlowType:   flowType,
+				TrafficGB:  trafficGB,
+				LimitGB:    inst.TrafficThresholdGB,
+			})
+		} else {
+			e.pushRingLog(inst.ID, inst.InstanceID, region, "info", "check",
+				fmt.Sprintf("运行窗内保持运行 (%s) · %s流量 %.2f/%.2f GB", info.Status, flowType, trafficGB, inst.TrafficThresholdGB))
+		}
+		return
+	}
+
+	// Outside schedule window.
+	if info.Status == "Running" {
+		if err := e.gcp.StopInstance(ctx, key, zone, inst.InstanceID); err != nil {
+			e.recordErrorOnce(ctx, inst, fmt.Sprintf("stop:%d", inst.ID), fmt.Sprintf("定时关机失败: %v", err))
+			return
+		}
+		e.clearError(fmt.Sprintf("stop:%d", inst.ID))
+		msg := fmt.Sprintf(
+			"GCP 实例 %s(%s) 已到计划关机时间并停止，当前%s流量: %.2f/%.2f GB",
+			inst.InstanceID, zone, flowType, trafficGB, inst.TrafficThresholdGB,
+		)
+		e.recordAudit(ctx, inst, "action", "stop", msg, false)
+		_ = e.notifier.Dispatch(ctx, notify.Event{
+			Type:       "stop",
+			Title:      fmt.Sprintf("GCP 定时关机 · %s", region),
+			Body:       msg,
+			InstanceID: inst.InstanceID,
+			RegionID:   region,
+			FlowType:   flowType,
+			TrafficGB:  trafficGB,
+			LimitGB:    inst.TrafficThresholdGB,
+		})
+	} else {
+		e.pushRingLog(inst.ID, inst.InstanceID, region, "info", "check",
 			fmt.Sprintf("计划停机窗内保持关机 (%s) · %s流量 %.2f/%.2f GB", info.Status, flowType, trafficGB, inst.TrafficThresholdGB))
 	}
 }

@@ -1,23 +1,32 @@
 # ECS CDT 管理面板
 
-轻量级、低内存占用的阿里云 CDT 流量监控与 ECS 自动化管理面板（Go 单二进制 + 内嵌静态前端 + SQLite）。
+轻量级、低内存占用的多云流量监控与实例自动化管理面板，支持 **阿里云 CDT + ECS** 与 **Google Cloud (GCP) Compute Engine + Cloud Monitoring**（Go 单二进制 + 内嵌静态前端 + SQLite）。
 
 ## 功能特性
 
 - **极低资源占用**：Go 单二进制 + 内嵌前端 + SQLite，Alpine 镜像仅约 10 MB，容器内实测常驻内存 < 15 MB，可直接限制 `mem_limit: 64m`。
-- **多阿里云账号管理**：
-  - 在「账号」弹窗维护多个不同账户下的阿里云 AccessKey，支持连通性测试；添加实例选择账号时自动拉取可用 ECS 实例，未获取到时支持手动录入。
-  - 系统按账号独立统计 CDT 境内/境外月度流量，并在添加/更新账号或实例后立即执行一次巡检。
-- **CDT 流量监控与熔断**：
-  - 自动区分境内（`cn-*` 排除 `cn-hongkong`、`cn-taiwan`）与境外流量，展示分地域明细，支持超限自动关机熔断。
-- **ECS 定时控制与手动防护**：
+- **多云账号管理（阿里云 & GCP）**：
+  - 在「账号」弹窗维护阿里云 AccessKey 或 GCP Service Account JSON 凭证，支持连通性测试与一键发现可用实例，未获取到时支持手动录入。
+  - 阿里云按账号统计 CDT 境内/境外月度流量；GCP 按项目统计月度出站流量（基于美国太平洋时间自然月），并在添加/更新账号或实例后立即执行一次巡检。
+- **流量监控与自动熔断**：
+  - 阿里云：自动区分境内（`cn-*` 排除 `cn-hongkong`、`cn-taiwan`）与境外流量，展示分地域明细，支持超限自动关机熔断。
+  - GCP：支持「同地域共享池（`region`）」与「单实例出站（`instance`）」两种流量口径，自动识别网络层（`STANDARD` / `PREMIUM`）并支持超限关机熔断。
+- **定时控制与手动防护**：
   - 支持跨零点定时开关机窗口（如 `08:00–00:00`、`22:00–06:00`）。
-  - 支持「自动开关机 / 仅超限关机 / 仅监控流量」三种策略模式，默认采用 `StopCharging`（节省停机）计费模式（可按实例切换为 `KeepCharging`）。
-  - 针对实例缺失或过渡态（`Starting` / `Stopping`）自动跳过指令，防止无效 API 调用刷屏。
+  - 支持「自动开关机 / 仅超限关机 / 仅监控流量」三种策略模式；阿里云默认采用 `StopCharging`（节省停机）计费模式（可按实例切换为 `KeepCharging`）。
+  - 针对实例缺失或过渡态（`Starting` / `Stopping` / `Repairing`）自动跳过指令，防止无效 API 调用刷屏。
 - **单页简洁交互**：
   - 账号凭证、实例配置、通知与调度设置全部弹窗完成；实例详情页内嵌实时巡检心跳与持久化审计日志。
 - **通知推送**：支持 Bark 与通用 Webhook（飞书、钉钉、自定义接口），支持按事件订阅。
 - **安全鉴权**：账号密码通过容器环境变量配置，内置防爆破限流、HttpOnly Cookie 会话及 SQLite AES-GCM 凭证加密存储。
+
+## GCP 接入准备
+
+1. **创建 Service Account 并下载 JSON 密钥**，至少授予以下两个 IAM 角色：
+   - `Compute Instance Admin (v1)`（`roles/compute.instanceAdmin.v1`）：用于拉取可用区与实例列表并执行启停操作。
+   - `Monitoring Viewer`（`roles/monitoring.viewer`）：用于查询 `compute.googleapis.com/instance/network/sent_bytes_count` 月度出站流量。
+2. **中国内地服务器部署代理说明**：
+   - GCP 客户端默认读取标准环境变量 `HTTPS_PROXY` / `HTTP_PROXY`（以及 `NO_PROXY`）。若部署在无法直连 `oauth2.googleapis.com`、`compute.googleapis.com`、`monitoring.googleapis.com` 的中国内地环境，请在 `.env` 或 `docker-compose.yml` 中配置 `HTTPS_PROXY`（如 `HTTPS_PROXY=http://127.0.0.1:7890`）。
 
 ## 快速部署（Docker Compose）
 

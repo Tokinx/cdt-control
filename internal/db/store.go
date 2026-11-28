@@ -1,8 +1,11 @@
 package db
 
 import (
+	"crypto/rsa"
+	"crypto/x509"
 	"database/sql"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,36 +15,70 @@ import (
 	"ecs-cdt-panel/internal/crypto"
 )
 
-// Account represents a saved Alibaba Cloud AccessKey credential profile.
+const (
+	ProviderAliyun = "aliyun"
+	ProviderGCP    = "gcp"
+)
+
+// GCPCredentials holds decrypted Google Cloud Service Account credentials.
+type GCPCredentials struct {
+	ProjectID    string
+	ClientEmail  string
+	PrivateKey   string
+	PrivateKeyID string
+	TokenURI     string
+	RawJSON      string
+}
+
+type serviceAccountPayload struct {
+	Type         string `json:"type"`
+	ProjectID    string `json:"project_id"`
+	PrivateKeyID string `json:"private_key_id"`
+	PrivateKey   string `json:"private_key"`
+	ClientEmail  string `json:"client_email"`
+	TokenURI     string `json:"token_uri"`
+}
+
+// Account represents a saved cloud credential profile (Aliyun AccessKey or GCP Service Account).
 type Account struct {
 	ID              int64   `json:"id"`
+	Provider        string  `json:"provider"`
 	Name            string  `json:"name"`
 	AccessKeyID     string  `json:"access_key_id"`
 	AccessKeyMasked string  `json:"access_key_masked"`
 	HasSecret       bool    `json:"has_secret"`
+	HasCredentials  bool    `json:"has_credentials"`
 	KeyFingerprint  string  `json:"key_fingerprint"`
+	ProjectID       string  `json:"project_id,omitempty"`
+	ClientEmail     string  `json:"client_email,omitempty"`
 	DomesticQuotaGB float64 `json:"domestic_quota_gb"`
 	OverseasQuotaGB float64 `json:"overseas_quota_gb"`
+	GCPQuotaGB      float64 `json:"gcp_quota_gb"`
 	Enabled         bool    `json:"enabled"`
 	CreatedAt       string  `json:"created_at"`
 	UpdatedAt       string  `json:"updated_at"`
 
 	accessKeySecretEnc string
+	credentialsEnc     string
 }
 
-// AccountInput carries create/update payload for an Alibaba Cloud account.
+// AccountInput carries create/update payload for an Aliyun or GCP account.
 type AccountInput struct {
-	Name            string
-	AccessKeyID     string
-	AccessKeySecret string // optional on update to keep existing secret
-	DomesticQuotaGB float64
-	OverseasQuotaGB float64
-	Enabled         bool
+	Provider           string
+	Name               string
+	AccessKeyID        string
+	AccessKeySecret    string // optional on update to keep existing secret
+	ServiceAccountJSON string // required for GCP on create; optional on update to preserve existing credentials
+	DomesticQuotaGB    float64
+	OverseasQuotaGB    float64
+	GCPQuotaGB         float64
+	Enabled            bool
 }
 
-// Instance represents a monitored ECS instance with CDT policy and optional standalone AccessKey.
+// Instance represents a monitored cloud instance with traffic policy and linked account.
 type Instance struct {
 	ID                    int64   `json:"id"`
+	Provider              string  `json:"provider"`
 	Name                  string  `json:"name"`
 	AccountID             *int64  `json:"account_id"`
 	AccountName           string  `json:"account_name,omitempty"`
@@ -51,7 +88,11 @@ type Instance struct {
 	HasSecret             bool    `json:"has_secret"`
 	KeyFingerprint        string  `json:"key_fingerprint"`
 	RegionID              string  `json:"region_id"`
+	Zone                  string  `json:"zone,omitempty"`
 	InstanceID            string  `json:"instance_id"`
+	NetworkTier           string  `json:"network_tier,omitempty"`
+	TrafficScope          string  `json:"traffic_scope,omitempty"`
+	CloudNumericID        string  `json:"cloud_numeric_id,omitempty"`
 	TrafficThresholdGB    float64 `json:"traffic_threshold_gb"`
 	WarnPercent           int     `json:"warn_percent"`
 	AutomationMode        string  `json:"automation_mode"` // full | fuse_only | paused
@@ -87,7 +128,11 @@ type InstanceInput struct {
 	AccessKeyID           string
 	AccessKeySecret       string // optional on update to keep existing secret
 	RegionID              string
+	Zone                  string
 	InstanceID            string
+	NetworkTier           string
+	TrafficScope          string
+	CloudNumericID        string
 	TrafficThresholdGB    float64
 	WarnPercent           int
 	AutomationMode        string
@@ -101,21 +146,24 @@ type InstanceInput struct {
 
 // InstanceTelemetryUpdate captures runtime fields updated by each poll cycle.
 type InstanceTelemetryUpdate struct {
-	Status     string
-	PublicIP   string
-	PrivateIP  string
-	Spec       string
-	OS         string
-	ChargeType string
-	TrafficGB  float64
-	FlowType   string
-	CheckedAt  string
-	LastError  string
+	Status         string
+	PublicIP       string
+	PrivateIP      string
+	Spec           string
+	OS             string
+	ChargeType     string
+	TrafficGB      float64
+	FlowType       string
+	CheckedAt      string
+	LastError      string
+	NetworkTier    string
+	CloudNumericID string
 }
 
-// CDTLatest holds the latest CDT traffic summary for one AccessKey fingerprint.
+// CDTLatest holds the latest monthly traffic summary for one credential fingerprint.
 type CDTLatest struct {
 	KeyFingerprint  string                 `json:"key_fingerprint"`
+	Provider        string                 `json:"provider"`
 	AccessKeyMasked string                 `json:"access_key_masked"`
 	Label           string                 `json:"label"`
 	DomesticBytes   int64                  `json:"domestic_bytes"`
@@ -200,14 +248,113 @@ func boolToInt(b bool) int {
 	return 0
 }
 
-// ListAccounts returns all configured Aliyun accounts with secrets masked.
+func normalizeProvider(p string) (string, error) {
+	p = strings.ToLower(strings.TrimSpace(p))
+	switch p {
+	case "", ProviderAliyun:
+		return ProviderAliyun, nil
+	case ProviderGCP:
+		return ProviderGCP, nil
+	default:
+		return "", fmt.Errorf("不支持的云厂商: %s", p)
+	}
+}
+
+func parseGCPServiceAccountJSON(raw string) (GCPCredentials, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return GCPCredentials{}, errors.New("Service Account JSON 不能为空")
+	}
+	var p serviceAccountPayload
+	if err := json.Unmarshal([]byte(trimmed), &p); err != nil {
+		return GCPCredentials{}, fmt.Errorf("解析 Service Account JSON 失败: %w", err)
+	}
+	if strings.TrimSpace(p.Type) != "service_account" {
+		return GCPCredentials{}, errors.New("Service Account JSON 的 type 必须为 service_account")
+	}
+	projectID := strings.TrimSpace(p.ProjectID)
+	clientEmail := strings.TrimSpace(p.ClientEmail)
+	if projectID == "" || clientEmail == "" || strings.TrimSpace(p.PrivateKey) == "" {
+		return GCPCredentials{}, errors.New("Service Account JSON 缺少 project_id、client_email 或 private_key")
+	}
+
+	block, _ := pem.Decode([]byte(p.PrivateKey))
+	if block == nil {
+		return GCPCredentials{}, errors.New("Service Account private_key 不是有效的 PEM 格式")
+	}
+	if key, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+		if _, ok := key.(*rsa.PrivateKey); !ok {
+			return GCPCredentials{}, errors.New("Service Account private_key 必须是 RSA 私钥")
+		}
+	} else if _, errPKCS1 := x509.ParsePKCS1PrivateKey(block.Bytes); errPKCS1 != nil {
+		return GCPCredentials{}, fmt.Errorf("解析 Service Account RSA 私钥失败: %w", err)
+	}
+
+	tokenURI := strings.TrimSpace(p.TokenURI)
+	if tokenURI == "" {
+		tokenURI = "https://oauth2.googleapis.com/token"
+	}
+	return GCPCredentials{
+		ProjectID:    projectID,
+		ClientEmail:  clientEmail,
+		PrivateKey:   p.PrivateKey,
+		PrivateKeyID: strings.TrimSpace(p.PrivateKeyID),
+		TokenURI:     tokenURI,
+		RawJSON:      trimmed,
+	}, nil
+}
+
+func regionFromZone(zone string) string {
+	zone = strings.TrimSpace(zone)
+	idx := strings.LastIndex(zone, "-")
+	if idx <= 0 {
+		return zone
+	}
+	return zone[:idx]
+}
+
+const accountSelectCols = `
+	id, provider, name, access_key_id, access_key_secret_enc, key_fingerprint,
+	project_id, client_email, credentials_enc,
+	domestic_quota_gb, overseas_quota_gb, gcp_quota_gb, enabled, created_at, updated_at
+`
+
+func scanAccount(scanner rowScanner) (Account, error) {
+	var a Account
+	var enabled int
+	if err := scanner.Scan(
+		&a.ID, &a.Provider, &a.Name, &a.AccessKeyID, &a.accessKeySecretEnc, &a.KeyFingerprint,
+		&a.ProjectID, &a.ClientEmail, &a.credentialsEnc,
+		&a.DomesticQuotaGB, &a.OverseasQuotaGB, &a.GCPQuotaGB, &enabled, &a.CreatedAt, &a.UpdatedAt,
+	); err != nil {
+		return Account{}, err
+	}
+	if strings.TrimSpace(a.Provider) == "" {
+		a.Provider = ProviderAliyun
+	}
+	if a.GCPQuotaGB <= 0 {
+		a.GCPQuotaGB = 200
+	}
+	a.Enabled = enabled == 1
+	if a.Provider == ProviderGCP {
+		a.HasSecret = a.credentialsEnc != ""
+		a.HasCredentials = a.credentialsEnc != ""
+		if a.ProjectID != "" {
+			a.AccessKeyMasked = a.ProjectID
+		} else {
+			a.AccessKeyMasked = crypto.MaskSecret(a.ClientEmail)
+		}
+	} else {
+		a.HasSecret = a.accessKeySecretEnc != ""
+		a.HasCredentials = a.HasSecret
+		a.AccessKeyMasked = crypto.MaskSecret(a.AccessKeyID)
+	}
+	return a, nil
+}
+
+// ListAccounts returns all configured cloud accounts with secrets masked.
 func (s *Store) ListAccounts() ([]Account, error) {
-	rows, err := s.db.Query(`
-		SELECT id, name, access_key_id, access_key_secret_enc, key_fingerprint,
-		       domestic_quota_gb, overseas_quota_gb, enabled, created_at, updated_at
-		FROM accounts
-		ORDER BY id ASC
-	`)
+	rows, err := s.db.Query(`SELECT ` + accountSelectCols + ` FROM accounts ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -215,17 +362,10 @@ func (s *Store) ListAccounts() ([]Account, error) {
 
 	var out []Account
 	for rows.Next() {
-		var a Account
-		var enabled int
-		if err := rows.Scan(
-			&a.ID, &a.Name, &a.AccessKeyID, &a.accessKeySecretEnc, &a.KeyFingerprint,
-			&a.DomesticQuotaGB, &a.OverseasQuotaGB, &enabled, &a.CreatedAt, &a.UpdatedAt,
-		); err != nil {
+		a, err := scanAccount(rows)
+		if err != nil {
 			return nil, err
 		}
-		a.Enabled = enabled == 1
-		a.HasSecret = a.accessKeySecretEnc != ""
-		a.AccessKeyMasked = crypto.MaskSecret(a.AccessKeyID)
 		out = append(out, a)
 	}
 	return out, rows.Err()
@@ -233,22 +373,11 @@ func (s *Store) ListAccounts() ([]Account, error) {
 
 // GetAccount fetches one account by ID.
 func (s *Store) GetAccount(id int64) (*Account, error) {
-	var a Account
-	var enabled int
-	err := s.db.QueryRow(`
-		SELECT id, name, access_key_id, access_key_secret_enc, key_fingerprint,
-		       domestic_quota_gb, overseas_quota_gb, enabled, created_at, updated_at
-		FROM accounts WHERE id = ?
-	`, id).Scan(
-		&a.ID, &a.Name, &a.AccessKeyID, &a.accessKeySecretEnc, &a.KeyFingerprint,
-		&a.DomesticQuotaGB, &a.OverseasQuotaGB, &enabled, &a.CreatedAt, &a.UpdatedAt,
-	)
+	row := s.db.QueryRow(`SELECT `+accountSelectCols+` FROM accounts WHERE id = ?`, id)
+	a, err := scanAccount(row)
 	if err != nil {
 		return nil, err
 	}
-	a.Enabled = enabled == 1
-	a.HasSecret = a.accessKeySecretEnc != ""
-	a.AccessKeyMasked = crypto.MaskSecret(a.AccessKeyID)
 	return &a, nil
 }
 
@@ -257,6 +386,9 @@ func (s *Store) GetAccountCredentials(id int64) (aliyun.Credentials, *Account, e
 	acc, err := s.GetAccount(id)
 	if err != nil {
 		return aliyun.Credentials{}, nil, err
+	}
+	if acc.Provider != ProviderAliyun {
+		return aliyun.Credentials{}, nil, fmt.Errorf("账号 %d 为 %s 类型，无法获取阿里云 AccessKey 凭证", id, acc.Provider)
 	}
 	secret, err := s.cipher.Decrypt(acc.accessKeySecretEnc)
 	if err != nil {
@@ -268,31 +400,151 @@ func (s *Store) GetAccountCredentials(id int64) (aliyun.Credentials, *Account, e
 	}, acc, nil
 }
 
-// CreateAccount creates a new Aliyun credential account.
-func (s *Store) CreateAccount(in AccountInput) (*Account, error) {
+// GetAccountGCPCredentials returns decrypted GCP Service Account credentials for an account ID.
+func (s *Store) GetAccountGCPCredentials(id int64) (GCPCredentials, *Account, error) {
+	acc, err := s.GetAccount(id)
+	if err != nil {
+		return GCPCredentials{}, nil, err
+	}
+	if acc.Provider != ProviderGCP {
+		return GCPCredentials{}, nil, fmt.Errorf("账号 %d 为 %s 类型，无法获取 GCP Service Account 凭证", id, acc.Provider)
+	}
+	rawJSON, err := s.cipher.Decrypt(acc.credentialsEnc)
+	if err != nil {
+		return GCPCredentials{}, nil, fmt.Errorf("decrypt account %d gcp credentials: %w", id, err)
+	}
+	creds, err := parseGCPServiceAccountJSON(rawJSON)
+	if err != nil {
+		return GCPCredentials{}, nil, fmt.Errorf("parse account %d gcp credentials: %w", id, err)
+	}
+	return creds, acc, nil
+}
+
+type accountWriteFields struct {
+	provider        string
+	name            string
+	akID            string
+	encSecret       string
+	fp              string
+	projectID       string
+	clientEmail     string
+	credentialsEnc  string
+	domesticQuotaGB float64
+	overseasQuotaGB float64
+	gcpQuotaGB      float64
+	enabled         int
+}
+
+func (s *Store) prepareAccountFields(in AccountInput, existing *Account) (accountWriteFields, error) {
+	providerInput := in.Provider
+	if existing != nil && strings.TrimSpace(providerInput) == "" {
+		providerInput = existing.Provider
+	}
+	provider, err := normalizeProvider(providerInput)
+	if err != nil {
+		return accountWriteFields{}, err
+	}
+	if existing != nil && provider != existing.Provider {
+		return accountWriteFields{}, fmt.Errorf("不支持修改账号的云厂商类型（当前为 %s）", existing.Provider)
+	}
+
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		return accountWriteFields{}, errors.New("账号名称不能为空")
+	}
+
+	domQuota := in.DomesticQuotaGB
+	if domQuota <= 0 {
+		domQuota = 20
+	}
+	ovsQuota := in.OverseasQuotaGB
+	if ovsQuota <= 0 {
+		ovsQuota = 180
+	}
+	gcpQuota := in.GCPQuotaGB
+	if gcpQuota <= 0 {
+		gcpQuota = 200
+	}
+
+	out := accountWriteFields{
+		provider:        provider,
+		name:            name,
+		domesticQuotaGB: domQuota,
+		overseasQuotaGB: ovsQuota,
+		gcpQuotaGB:      gcpQuota,
+		enabled:         boolToInt(in.Enabled),
+	}
+
+	if provider == ProviderGCP {
+		rawJSON := strings.TrimSpace(in.ServiceAccountJSON)
+		if rawJSON != "" {
+			creds, err := parseGCPServiceAccountJSON(rawJSON)
+			if err != nil {
+				return accountWriteFields{}, err
+			}
+			encCreds, err := s.cipher.Encrypt(creds.RawJSON)
+			if err != nil {
+				return accountWriteFields{}, err
+			}
+			out.projectID = creds.ProjectID
+			out.clientEmail = creds.ClientEmail
+			out.credentialsEnc = encCreds
+		} else if existing != nil && existing.credentialsEnc != "" {
+			out.projectID = existing.ProjectID
+			out.clientEmail = existing.ClientEmail
+			out.credentialsEnc = existing.credentialsEnc
+		} else {
+			return accountWriteFields{}, errors.New("GCP 账号必须提供 Service Account JSON")
+		}
+		out.akID = out.projectID
+		out.encSecret = ""
+		out.fp = crypto.KeyFingerprint("gcp:" + out.projectID + ":" + out.clientEmail)
+		return out, nil
+	}
+
 	akID := strings.TrimSpace(in.AccessKeyID)
 	akSecret := strings.TrimSpace(in.AccessKeySecret)
-	if strings.TrimSpace(in.Name) == "" || akID == "" || akSecret == "" {
-		return nil, errors.New("账号名称、AccessKey ID 和 AccessKey Secret 均不能为空")
+	if akID == "" {
+		return accountWriteFields{}, errors.New("账号名称和 AccessKey ID 不能为空")
 	}
-	encSecret, err := s.cipher.Encrypt(akSecret)
+	if existing == nil && akSecret == "" {
+		return accountWriteFields{}, errors.New("账号名称、AccessKey ID 和 AccessKey Secret 均不能为空")
+	}
+	encSecret := ""
+	if existing != nil {
+		encSecret = existing.accessKeySecretEnc
+	}
+	if akSecret != "" {
+		encSecret, err = s.cipher.Encrypt(akSecret)
+		if err != nil {
+			return accountWriteFields{}, err
+		}
+	}
+	out.akID = akID
+	out.encSecret = encSecret
+	out.fp = crypto.KeyFingerprint(akID)
+	return out, nil
+}
+
+// CreateAccount creates a new Aliyun or GCP credential account.
+func (s *Store) CreateAccount(in AccountInput) (*Account, error) {
+	fields, err := s.prepareAccountFields(in, nil)
 	if err != nil {
 		return nil, err
 	}
-	if in.DomesticQuotaGB <= 0 {
-		in.DomesticQuotaGB = 20
-	}
-	if in.OverseasQuotaGB <= 0 {
-		in.OverseasQuotaGB = 180
-	}
 
 	now := nowStr()
-	fp := crypto.KeyFingerprint(akID)
 	res, err := s.db.Exec(`
-		INSERT INTO accounts (name, access_key_id, access_key_secret_enc, key_fingerprint,
-		                      domestic_quota_gb, overseas_quota_gb, enabled, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, strings.TrimSpace(in.Name), akID, encSecret, fp, in.DomesticQuotaGB, in.OverseasQuotaGB, boolToInt(in.Enabled), now, now)
+		INSERT INTO accounts (
+			provider, name, access_key_id, access_key_secret_enc, key_fingerprint,
+			project_id, client_email, credentials_enc,
+			domestic_quota_gb, overseas_quota_gb, gcp_quota_gb, enabled, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`,
+		fields.provider, fields.name, fields.akID, fields.encSecret, fields.fp,
+		fields.projectID, fields.clientEmail, fields.credentialsEnc,
+		fields.domesticQuotaGB, fields.overseasQuotaGB, fields.gcpQuotaGB, fields.enabled, now, now,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -309,26 +561,11 @@ func (s *Store) UpdateAccount(id int64, in AccountInput) (*Account, error) {
 	if err != nil {
 		return nil, err
 	}
-	akID := strings.TrimSpace(in.AccessKeyID)
-	if strings.TrimSpace(in.Name) == "" || akID == "" {
-		return nil, errors.New("账号名称和 AccessKey ID 不能为空")
+	fields, err := s.prepareAccountFields(in, existing)
+	if err != nil {
+		return nil, err
 	}
 
-	encSecret := existing.accessKeySecretEnc
-	if strings.TrimSpace(in.AccessKeySecret) != "" {
-		encSecret, err = s.cipher.Encrypt(strings.TrimSpace(in.AccessKeySecret))
-		if err != nil {
-			return nil, err
-		}
-	}
-	if in.DomesticQuotaGB <= 0 {
-		in.DomesticQuotaGB = 20
-	}
-	if in.OverseasQuotaGB <= 0 {
-		in.OverseasQuotaGB = 180
-	}
-
-	fp := crypto.KeyFingerprint(akID)
 	now := nowStr()
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -338,19 +575,24 @@ func (s *Store) UpdateAccount(id int64, in AccountInput) (*Account, error) {
 
 	_, err = tx.Exec(`
 		UPDATE accounts
-		SET name = ?, access_key_id = ?, access_key_secret_enc = ?, key_fingerprint = ?,
-		    domestic_quota_gb = ?, overseas_quota_gb = ?, enabled = ?, updated_at = ?
+		SET provider = ?, name = ?, access_key_id = ?, access_key_secret_enc = ?, key_fingerprint = ?,
+		    project_id = ?, client_email = ?, credentials_enc = ?,
+		    domestic_quota_gb = ?, overseas_quota_gb = ?, gcp_quota_gb = ?, enabled = ?, updated_at = ?
 		WHERE id = ?
-	`, strings.TrimSpace(in.Name), akID, encSecret, fp, in.DomesticQuotaGB, in.OverseasQuotaGB, boolToInt(in.Enabled), now, id)
+	`,
+		fields.provider, fields.name, fields.akID, fields.encSecret, fields.fp,
+		fields.projectID, fields.clientEmail, fields.credentialsEnc,
+		fields.domesticQuotaGB, fields.overseasQuotaGB, fields.gcpQuotaGB, fields.enabled, now, id,
+	)
 	if err != nil {
 		return nil, err
 	}
 
 	_, err = tx.Exec(`
 		UPDATE instances
-		SET key_fingerprint = ?, updated_at = ?
+		SET key_fingerprint = ?, provider = ?, updated_at = ?
 		WHERE account_id = ? AND access_key_id = ''
-	`, fp, now, id)
+	`, fields.fp, fields.provider, now, id)
 	if err != nil {
 		return nil, err
 	}
@@ -383,20 +625,23 @@ func (s *Store) DeleteAccount(id int64) error {
 	return nil
 }
 
+const instanceSelectQuery = `
+	SELECT i.id, i.provider, COALESCE(a.provider, ''), i.name, i.account_id, COALESCE(a.name, ''),
+	       i.access_key_id, COALESCE(a.access_key_id, ''), i.access_key_secret_enc, COALESCE(a.access_key_secret_enc, ''),
+	       COALESCE(a.project_id, ''), COALESCE(a.client_email, ''), COALESCE(a.credentials_enc, ''),
+	       i.key_fingerprint, i.region_id, i.zone, i.instance_id, i.network_tier, i.traffic_scope, i.cloud_numeric_id,
+	       i.traffic_threshold_gb, i.warn_percent, i.automation_mode,
+	       i.enable_schedule_control, i.schedule_start, i.schedule_stop, i.force_stop, i.stopped_mode, i.enabled,
+	       i.last_status, i.last_public_ip, i.last_private_ip, i.last_spec, i.last_os, i.last_charge_type,
+	       i.last_traffic_gb, i.last_flow_type, i.last_checked_at, i.last_error, i.warned_month, i.fused_month,
+	       i.created_at, i.updated_at
+	FROM instances i
+	LEFT JOIN accounts a ON a.id = i.account_id
+`
+
 // ListInstances returns all configured instances joined with their linked account name.
 func (s *Store) ListInstances() ([]Instance, error) {
-	rows, err := s.db.Query(`
-		SELECT i.id, i.name, i.account_id, COALESCE(a.name, ''), i.access_key_id, COALESCE(a.access_key_id, ''),
-		       i.access_key_secret_enc, COALESCE(a.access_key_secret_enc, ''), i.key_fingerprint,
-		       i.region_id, i.instance_id, i.traffic_threshold_gb, i.warn_percent, i.automation_mode,
-		       i.enable_schedule_control, i.schedule_start, i.schedule_stop, i.force_stop, i.stopped_mode, i.enabled,
-		       i.last_status, i.last_public_ip, i.last_private_ip, i.last_spec, i.last_os, i.last_charge_type,
-		       i.last_traffic_gb, i.last_flow_type, i.last_checked_at, i.last_error, i.warned_month, i.fused_month,
-		       i.created_at, i.updated_at
-		FROM instances i
-		LEFT JOIN accounts a ON a.id = i.account_id
-		ORDER BY i.id ASC
-	`)
+	rows, err := s.db.Query(instanceSelectQuery + ` ORDER BY i.id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -415,18 +660,7 @@ func (s *Store) ListInstances() ([]Instance, error) {
 
 // GetInstance returns a single instance by local ID.
 func (s *Store) GetInstance(id int64) (*Instance, error) {
-	row := s.db.QueryRow(`
-		SELECT i.id, i.name, i.account_id, COALESCE(a.name, ''), i.access_key_id, COALESCE(a.access_key_id, ''),
-		       i.access_key_secret_enc, COALESCE(a.access_key_secret_enc, ''), i.key_fingerprint,
-		       i.region_id, i.instance_id, i.traffic_threshold_gb, i.warn_percent, i.automation_mode,
-		       i.enable_schedule_control, i.schedule_start, i.schedule_stop, i.force_stop, i.stopped_mode, i.enabled,
-		       i.last_status, i.last_public_ip, i.last_private_ip, i.last_spec, i.last_os, i.last_charge_type,
-		       i.last_traffic_gb, i.last_flow_type, i.last_checked_at, i.last_error, i.warned_month, i.fused_month,
-		       i.created_at, i.updated_at
-		FROM instances i
-		LEFT JOIN accounts a ON a.id = i.account_id
-		WHERE i.id = ?
-	`, id)
+	row := s.db.QueryRow(instanceSelectQuery+` WHERE i.id = ?`, id)
 	inst, err := scanInstanceRow(row)
 	if err != nil {
 		return nil, err
@@ -441,13 +675,16 @@ type rowScanner interface {
 func scanInstanceRow(scanner rowScanner) (Instance, error) {
 	var inst Instance
 	var accountID sql.NullInt64
-	var accName, instAK, accAK, instSecEnc, accSecEnc string
+	var accProvider, accName, instAK, accAK, instSecEnc, accSecEnc string
+	var accProjectID, accClientEmail, accCredsEnc string
 	var schedCtrl, forceStop, enabled int
 
 	err := scanner.Scan(
-		&inst.ID, &inst.Name, &accountID, &accName, &instAK, &accAK,
-		&instSecEnc, &accSecEnc, &inst.KeyFingerprint,
-		&inst.RegionID, &inst.InstanceID, &inst.TrafficThresholdGB, &inst.WarnPercent, &inst.AutomationMode,
+		&inst.ID, &inst.Provider, &accProvider, &inst.Name, &accountID, &accName,
+		&instAK, &accAK, &instSecEnc, &accSecEnc,
+		&accProjectID, &accClientEmail, &accCredsEnc,
+		&inst.KeyFingerprint, &inst.RegionID, &inst.Zone, &inst.InstanceID, &inst.NetworkTier, &inst.TrafficScope, &inst.CloudNumericID,
+		&inst.TrafficThresholdGB, &inst.WarnPercent, &inst.AutomationMode,
 		&schedCtrl, &inst.ScheduleStart, &inst.ScheduleStop, &forceStop, &inst.StoppedMode, &enabled,
 		&inst.LastStatus, &inst.LastPublicIP, &inst.LastPrivateIP, &inst.LastSpec, &inst.LastOS, &inst.LastChargeType,
 		&inst.LastTrafficGB, &inst.LastFlowType, &inst.LastCheckedAt, &inst.LastError, &inst.WarnedMonth, &inst.FusedMonth,
@@ -455,6 +692,13 @@ func scanInstanceRow(scanner rowScanner) (Instance, error) {
 	)
 	if err != nil {
 		return Instance{}, err
+	}
+	if strings.TrimSpace(inst.Provider) == "" {
+		if strings.TrimSpace(accProvider) != "" {
+			inst.Provider = accProvider
+		} else {
+			inst.Provider = ProviderAliyun
+		}
 	}
 	if accountID.Valid {
 		v := accountID.Int64
@@ -473,14 +717,26 @@ func scanInstanceRow(scanner rowScanner) (Instance, error) {
 		effectiveSec = accSecEnc
 	}
 	inst.AccessKeyID = effectiveAK
-	inst.AccessKeyMasked = crypto.MaskSecret(effectiveAK)
-	inst.HasSecret = effectiveSec != ""
-	inst.accessKeySecretEnc = effectiveSec
+	if inst.Provider == ProviderGCP {
+		inst.HasSecret = accCredsEnc != ""
+		if accProjectID != "" {
+			inst.AccessKeyMasked = accProjectID
+		} else {
+			inst.AccessKeyMasked = crypto.MaskSecret(accClientEmail)
+		}
+	} else {
+		inst.AccessKeyMasked = crypto.MaskSecret(effectiveAK)
+		inst.HasSecret = effectiveSec != ""
+		inst.accessKeySecretEnc = effectiveSec
+	}
 	return inst, nil
 }
 
 // ResolveInstanceCredentials resolves effective Aliyun credentials for an instance.
 func (s *Store) ResolveInstanceCredentials(inst *Instance) (aliyun.Credentials, error) {
+	if inst.Provider == ProviderGCP {
+		return aliyun.Credentials{}, errors.New("GCP 实例不支持获取阿里云 AccessKey 凭证")
+	}
 	if inst.UseCustomKey {
 		secret, err := s.cipher.Decrypt(inst.accessKeySecretEnc)
 		if err != nil {
@@ -501,47 +757,127 @@ func (s *Store) ResolveInstanceCredentials(inst *Instance) (aliyun.Credentials, 
 	return aliyun.Credentials{}, errors.New("实例未关联阿里云账号或独立 AccessKey")
 }
 
-// CreateInstance validates and persists a new ECS+CDT monitored instance.
-func (s *Store) CreateInstance(in InstanceInput) (*Instance, error) {
-	regionID := strings.TrimSpace(in.RegionID)
-	instanceID := strings.TrimSpace(in.InstanceID)
-	if regionID == "" || instanceID == "" {
-		return nil, errors.New("地域 RegionId 和实例 InstanceId 不能为空")
+// ResolveInstanceGCPCredentials resolves effective GCP Service Account credentials for an instance.
+func (s *Store) ResolveInstanceGCPCredentials(inst *Instance) (GCPCredentials, error) {
+	if inst.Provider != ProviderGCP {
+		return GCPCredentials{}, fmt.Errorf("实例 %d 为 %s 类型，无法获取 GCP 凭证", inst.ID, inst.Provider)
 	}
+	if inst.AccountID != nil {
+		creds, _, err := s.GetAccountGCPCredentials(*inst.AccountID)
+		return creds, err
+	}
+	return GCPCredentials{}, errors.New("GCP 实例未关联 GCP 账号")
+}
 
+type instanceWriteFields struct {
+	provider       string
+	name           string
+	accountID      int64
+	fp             string
+	regionID       string
+	zone           string
+	instanceID     string
+	networkTier    string
+	trafficScope   string
+	cloudNumericID string
+	mode           string
+	stoppedMode    string
+	warnPct        int
+}
+
+func (s *Store) prepareInstanceFields(in *InstanceInput) (instanceWriteFields, error) {
 	if in.AccountID == nil || *in.AccountID <= 0 {
-		return nil, errors.New("请先在「账号」中添加并选择关联的阿里云账号")
+		return instanceWriteFields{}, errors.New("请先在「账号」中添加并选择关联的云账号")
 	}
 	acc, err := s.GetAccount(*in.AccountID)
 	if err != nil {
-		return nil, fmt.Errorf("关联账号不存在: %w", err)
+		return instanceWriteFields{}, fmt.Errorf("关联账号不存在: %w", err)
 	}
-	accountIDVal := acc.ID
-	fp := acc.KeyFingerprint
-	akID, encSecret := "", ""
-
-	mode, stoppedMode, warnPct, err := normalizePolicyInput(&in)
+	provider, err := normalizeProvider(acc.Provider)
 	if err != nil {
-		return nil, err
+		return instanceWriteFields{}, err
+	}
+
+	instanceID := strings.TrimSpace(in.InstanceID)
+	regionID := strings.TrimSpace(in.RegionID)
+	zone := strings.TrimSpace(in.Zone)
+	trafficScope := strings.TrimSpace(in.TrafficScope)
+
+	if provider == ProviderGCP {
+		if zone == "" && strings.Count(regionID, "-") >= 2 {
+			zone = regionID
+		}
+		if zone == "" {
+			return instanceWriteFields{}, errors.New("GCP 实例可用区 Zone 不能为空")
+		}
+		if instanceID == "" {
+			return instanceWriteFields{}, errors.New("GCP 实例名称 InstanceId 不能为空")
+		}
+		regionID = regionFromZone(zone)
+		switch trafficScope {
+		case "", "region":
+			trafficScope = "region"
+		case "instance":
+		default:
+			return instanceWriteFields{}, fmt.Errorf("不支持的 GCP 流量口径: %s", trafficScope)
+		}
+	} else {
+		if regionID == "" || instanceID == "" {
+			return instanceWriteFields{}, errors.New("地域 RegionId 和实例 InstanceId 不能为空")
+		}
+		if trafficScope == "" {
+			trafficScope = "region"
+		}
+	}
+
+	mode, stoppedMode, warnPct, err := normalizePolicyInput(in)
+	if err != nil {
+		return instanceWriteFields{}, err
 	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		name = instanceID
 	}
 
+	return instanceWriteFields{
+		provider:       provider,
+		name:           name,
+		accountID:      acc.ID,
+		fp:             acc.KeyFingerprint,
+		regionID:       regionID,
+		zone:           zone,
+		instanceID:     instanceID,
+		networkTier:    strings.TrimSpace(in.NetworkTier),
+		trafficScope:   trafficScope,
+		cloudNumericID: strings.TrimSpace(in.CloudNumericID),
+		mode:           mode,
+		stoppedMode:    stoppedMode,
+		warnPct:        warnPct,
+	}, nil
+}
+
+// CreateInstance validates and persists a new monitored cloud instance.
+func (s *Store) CreateInstance(in InstanceInput) (*Instance, error) {
+	fields, err := s.prepareInstanceFields(&in)
+	if err != nil {
+		return nil, err
+	}
+
 	now := nowStr()
 	res, err := s.db.Exec(`
 		INSERT INTO instances (
-			name, account_id, access_key_id, access_key_secret_enc, key_fingerprint,
-			region_id, instance_id, traffic_threshold_gb, warn_percent, automation_mode,
+			provider, name, account_id, access_key_id, access_key_secret_enc, key_fingerprint,
+			region_id, zone, instance_id, network_tier, traffic_scope, cloud_numeric_id,
+			traffic_threshold_gb, warn_percent, automation_mode,
 			enable_schedule_control, schedule_start, schedule_stop, force_stop, stopped_mode, enabled,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
-		name, accountIDVal, akID, encSecret, fp,
-		regionID, instanceID, in.TrafficThresholdGB, warnPct, mode,
+		fields.provider, fields.name, fields.accountID, fields.fp,
+		fields.regionID, fields.zone, fields.instanceID, fields.networkTier, fields.trafficScope, fields.cloudNumericID,
+		in.TrafficThresholdGB, fields.warnPct, fields.mode,
 		boolToInt(in.EnableScheduleControl), strings.TrimSpace(in.ScheduleStart), strings.TrimSpace(in.ScheduleStop),
-		boolToInt(in.ForceStop), stoppedMode, boolToInt(in.Enabled),
+		boolToInt(in.ForceStop), fields.stoppedMode, boolToInt(in.Enabled),
 		now, now,
 	)
 	if err != nil {
@@ -559,46 +895,26 @@ func (s *Store) UpdateInstance(id int64, in InstanceInput) (*Instance, error) {
 	if _, err := s.GetInstance(id); err != nil {
 		return nil, err
 	}
-
-	regionID := strings.TrimSpace(in.RegionID)
-	instanceID := strings.TrimSpace(in.InstanceID)
-	if regionID == "" || instanceID == "" {
-		return nil, errors.New("地域 RegionId 和实例 InstanceId 不能为空")
-	}
-
-	if in.AccountID == nil || *in.AccountID <= 0 {
-		return nil, errors.New("请选择关联的阿里云账号")
-	}
-	acc, err := s.GetAccount(*in.AccountID)
-	if err != nil {
-		return nil, fmt.Errorf("关联账号不存在: %w", err)
-	}
-	accountIDVal := acc.ID
-	fp := acc.KeyFingerprint
-	akID, encSecret := "", ""
-
-	mode, stoppedMode, warnPct, err := normalizePolicyInput(&in)
+	fields, err := s.prepareInstanceFields(&in)
 	if err != nil {
 		return nil, err
-	}
-	name := strings.TrimSpace(in.Name)
-	if name == "" {
-		name = instanceID
 	}
 
 	now := nowStr()
 	_, err = s.db.Exec(`
 		UPDATE instances
-		SET name = ?, account_id = ?, access_key_id = ?, access_key_secret_enc = ?, key_fingerprint = ?,
-		    region_id = ?, instance_id = ?, traffic_threshold_gb = ?, warn_percent = ?, automation_mode = ?,
+		SET provider = ?, name = ?, account_id = ?, access_key_id = '', access_key_secret_enc = '', key_fingerprint = ?,
+		    region_id = ?, zone = ?, instance_id = ?, network_tier = ?, traffic_scope = ?, cloud_numeric_id = ?,
+		    traffic_threshold_gb = ?, warn_percent = ?, automation_mode = ?,
 		    enable_schedule_control = ?, schedule_start = ?, schedule_stop = ?, force_stop = ?, stopped_mode = ?, enabled = ?,
 		    updated_at = ?
 		WHERE id = ?
 	`,
-		name, accountIDVal, akID, encSecret, fp,
-		regionID, instanceID, in.TrafficThresholdGB, warnPct, mode,
+		fields.provider, fields.name, fields.accountID, fields.fp,
+		fields.regionID, fields.zone, fields.instanceID, fields.networkTier, fields.trafficScope, fields.cloudNumericID,
+		in.TrafficThresholdGB, fields.warnPct, fields.mode,
 		boolToInt(in.EnableScheduleControl), strings.TrimSpace(in.ScheduleStart), strings.TrimSpace(in.ScheduleStop),
-		boolToInt(in.ForceStop), stoppedMode, boolToInt(in.Enabled),
+		boolToInt(in.ForceStop), fields.stoppedMode, boolToInt(in.Enabled),
 		now, id,
 	)
 	if err != nil {
@@ -671,18 +987,25 @@ func (s *Store) DeleteInstance(id int64) error {
 	return nil
 }
 
-// UpdateInstanceTelemetry persists latest queried ECS metadata, traffic, and error state.
+// UpdateInstanceTelemetry persists latest queried instance metadata, traffic, and error state.
 func (s *Store) UpdateInstanceTelemetry(id int64, u InstanceTelemetryUpdate) error {
+	networkTier := strings.TrimSpace(u.NetworkTier)
+	cloudNumericID := strings.TrimSpace(u.CloudNumericID)
 	_, err := s.db.Exec(`
 		UPDATE instances
 		SET last_status = ?, last_public_ip = ?, last_private_ip = ?, last_spec = ?,
 		    last_os = ?, last_charge_type = ?, last_traffic_gb = ?, last_flow_type = ?,
-		    last_checked_at = ?, last_error = ?
+		    last_checked_at = ?, last_error = ?,
+		    network_tier = CASE WHEN ? != '' THEN ? ELSE network_tier END,
+		    cloud_numeric_id = CASE WHEN ? != '' THEN ? ELSE cloud_numeric_id END
 		WHERE id = ?
 	`,
 		u.Status, u.PublicIP, u.PrivateIP, u.Spec,
 		u.OS, u.ChargeType, u.TrafficGB, u.FlowType,
-		u.CheckedAt, u.LastError, id,
+		u.CheckedAt, u.LastError,
+		networkTier, networkTier,
+		cloudNumericID, cloudNumericID,
+		id,
 	)
 	return err
 }
@@ -693,16 +1016,21 @@ func (s *Store) MarkInstanceMonthFlags(id int64, warnedMonth, fusedMonth string)
 	return err
 }
 
-// UpsertCDTLatest updates the current CDT summary row for one credential fingerprint.
+// UpsertCDTLatest updates the current traffic summary row for one credential fingerprint.
 func (s *Store) UpsertCDTLatest(item CDTLatest) error {
+	provider := strings.TrimSpace(item.Provider)
+	if provider == "" {
+		provider = ProviderAliyun
+	}
 	detailsBytes, _ := json.Marshal(item.Details)
 	_, err := s.db.Exec(`
 		INSERT INTO cdt_latest (
-			key_fingerprint, access_key_masked, label, domestic_bytes, overseas_bytes,
+			key_fingerprint, provider, access_key_masked, label, domestic_bytes, overseas_bytes,
 			domestic_gb, overseas_gb, domestic_quota_gb, overseas_quota_gb,
 			details_json, last_error, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(key_fingerprint) DO UPDATE SET
+			provider = excluded.provider,
 			access_key_masked = excluded.access_key_masked,
 			label = excluded.label,
 			domestic_bytes = excluded.domestic_bytes,
@@ -715,17 +1043,17 @@ func (s *Store) UpsertCDTLatest(item CDTLatest) error {
 			last_error = excluded.last_error,
 			updated_at = excluded.updated_at
 	`,
-		item.KeyFingerprint, item.AccessKeyMasked, item.Label, item.DomesticBytes, item.OverseasBytes,
+		item.KeyFingerprint, provider, item.AccessKeyMasked, item.Label, item.DomesticBytes, item.OverseasBytes,
 		item.DomesticGB, item.OverseasGB, item.DomesticQuotaGB, item.OverseasQuotaGB,
 		string(detailsBytes), item.LastError, item.UpdatedAt,
 	)
 	return err
 }
 
-// ListCDTLatest returns latest CDT traffic summaries for all active credentials.
+// ListCDTLatest returns latest traffic summaries for all active credentials.
 func (s *Store) ListCDTLatest() ([]CDTLatest, error) {
 	rows, err := s.db.Query(`
-		SELECT key_fingerprint, access_key_masked, label, domestic_bytes, overseas_bytes,
+		SELECT key_fingerprint, provider, access_key_masked, label, domestic_bytes, overseas_bytes,
 		       domestic_gb, overseas_gb, domestic_quota_gb, overseas_quota_gb,
 		       details_json, last_error, updated_at
 		FROM cdt_latest
@@ -741,13 +1069,16 @@ func (s *Store) ListCDTLatest() ([]CDTLatest, error) {
 		var item CDTLatest
 		var detailsJSON string
 		if err := rows.Scan(
-			&item.KeyFingerprint, &item.AccessKeyMasked, &item.Label,
+			&item.KeyFingerprint, &item.Provider, &item.AccessKeyMasked, &item.Label,
 			&item.DomesticBytes, &item.OverseasBytes,
 			&item.DomesticGB, &item.OverseasGB,
 			&item.DomesticQuotaGB, &item.OverseasQuotaGB,
 			&detailsJSON, &item.LastError, &item.UpdatedAt,
 		); err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(item.Provider) == "" {
+			item.Provider = ProviderAliyun
 		}
 		_ = json.Unmarshal([]byte(detailsJSON), &item.Details)
 		if item.Details == nil {

@@ -1,6 +1,10 @@
 package db
 
-import "fmt"
+import (
+	"database/sql"
+	"fmt"
+	"strings"
+)
 
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS accounts (
@@ -98,5 +102,74 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(schemaSQL); err != nil {
 		return fmt.Errorf("exec schema: %w", err)
 	}
+
+	migrations := []struct {
+		table  string
+		column string
+		def    string
+	}{
+		// accounts multi-cloud columns
+		{table: "accounts", column: "provider", def: "TEXT NOT NULL DEFAULT 'aliyun'"},
+		{table: "accounts", column: "project_id", def: "TEXT NOT NULL DEFAULT ''"},
+		{table: "accounts", column: "client_email", def: "TEXT NOT NULL DEFAULT ''"},
+		{table: "accounts", column: "credentials_enc", def: "TEXT NOT NULL DEFAULT ''"},
+		{table: "accounts", column: "gcp_quota_gb", def: "REAL NOT NULL DEFAULT 200"},
+
+		// instances multi-cloud columns
+		{table: "instances", column: "provider", def: "TEXT NOT NULL DEFAULT 'aliyun'"},
+		{table: "instances", column: "zone", def: "TEXT NOT NULL DEFAULT ''"},
+		{table: "instances", column: "network_tier", def: "TEXT NOT NULL DEFAULT ''"},
+		{table: "instances", column: "traffic_scope", def: "TEXT NOT NULL DEFAULT 'region'"},
+		{table: "instances", column: "cloud_numeric_id", def: "TEXT NOT NULL DEFAULT ''"},
+
+		// cdt_latest multi-cloud columns
+		{table: "cdt_latest", column: "provider", def: "TEXT NOT NULL DEFAULT 'aliyun'"},
+	}
+
+	for _, m := range migrations {
+		if err := s.ensureColumn(m.table, m.column, m.def); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func (s *Store) ensureColumn(table, column, def string) error {
+	exists, err := s.columnExists(table, column)
+	if err != nil {
+		return fmt.Errorf("check column %s.%s: %w", table, column, err)
+	}
+	if exists {
+		return nil
+	}
+	if _, err := s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, def)); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", table, column, err)
+	}
+	return nil
+}
+
+func (s *Store) columnExists(table, column string) (bool, error) {
+	rows, err := s.db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, column) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
