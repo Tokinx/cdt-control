@@ -4,6 +4,7 @@ const state = {
   dashboard: null,
   accounts: [],
   providerFilter: "all",
+  currentView: "instances",
   accountFormProvider: "aliyun",
   activeInstanceId: null,
   ipMasked: true,
@@ -71,6 +72,10 @@ function regionFromZone(zone) {
 function matchesProviderFilter(item) {
   if (state.providerFilter === "all") return true;
   return normalizeProvider(item?.provider) === state.providerFilter;
+}
+
+function formatFlowTypeLabel(flowType) {
+  return String(flowType ?? "").replace(/^GCP\s+/, "");
 }
 
 const ICONS = {
@@ -183,7 +188,7 @@ function toggleGlobalIPMask() {
   syncGlobalIPMaskButton();
 
   if (state.dashboard) {
-    renderInstancesTable(state.dashboard.instances || []);
+    renderPages();
   }
   if (state.activeInstanceId && state.detailInstanceCache) {
     renderDetailMetaList(state.detailInstanceCache.instance, state.detailInstanceCache.cdt);
@@ -1151,25 +1156,62 @@ async function setLoggedIn(username) {
   handleHashRoute();
 }
 
+function syncTopbarNav(activeView) {
+  const navInstances = $("#nav-instances");
+  const navAccounts = $("#nav-accounts");
+  if (!navInstances || !navAccounts) return;
+
+  navInstances.removeAttribute("aria-current");
+  navAccounts.removeAttribute("aria-current");
+  navInstances.classList.remove("is-ancestor");
+
+  if (activeView === "instances") {
+    navInstances.setAttribute("aria-current", "page");
+  } else if (activeView === "accounts") {
+    navAccounts.setAttribute("aria-current", "page");
+  } else if (activeView === "detail") {
+    navInstances.classList.add("is-ancestor");
+  }
+}
+
 function handleHashRoute() {
   if (!state.authenticated) return;
   const hash = location.hash || "";
   const match = hash.match(/^#instance\/(\d+)$/);
   if (match) {
     openInstanceDetail(Number(match[1]), false);
+  } else if (hash === "#accounts") {
+    showAccountsView(false);
   } else {
-    showDashboardView(false);
+    showInstancesView(false);
   }
 }
 
-function showDashboardView(pushHash = true) {
+function showInstancesView(pushHash = true) {
+  state.currentView = "instances";
   state.activeInstanceId = null;
   state.detailInstanceCache = null;
   state.detailIPOverrides.clear();
+  $("#accounts-view").hidden = true;
   $("#detail-view").hidden = true;
-  $("#dashboard-view").hidden = false;
-  if (pushHash && location.hash) {
-    history.pushState(null, "", "#");
+  $("#instances-view").hidden = false;
+  syncTopbarNav("instances");
+  if (pushHash && location.hash !== "#instances" && location.hash !== "") {
+    history.pushState(null, "", "#instances");
+  }
+}
+
+function showAccountsView(pushHash = true) {
+  state.currentView = "accounts";
+  state.activeInstanceId = null;
+  state.detailInstanceCache = null;
+  state.detailIPOverrides.clear();
+  $("#instances-view").hidden = true;
+  $("#detail-view").hidden = true;
+  $("#accounts-view").hidden = false;
+  syncTopbarNav("accounts");
+  if (pushHash && location.hash !== "#accounts") {
+    history.pushState(null, "", "#accounts");
   }
 }
 
@@ -1183,7 +1225,7 @@ async function refreshAll() {
   state.dashboard = dash;
   state.accounts = accRes.accounts || [];
 
-  renderDashboard();
+  renderPages();
   if (state.activeInstanceId) {
     await refreshDetailView(state.activeInstanceId);
   }
@@ -1197,119 +1239,22 @@ function syncProviderFilterPills() {
   }
 }
 
-function renderDashboard() {
+function syncLastRunLabels(scheduler, cards) {
+  const syncAt = scheduler?.last_run_at || cards[0]?.updated_at || "";
+  const html = syncAt ? `${ICONS.clock}<span>上次巡检 ${esc(fmtTime(syncAt))}</span>` : "";
+  const instSync = $("#instances-sync-label");
+  const accSync = $("#accounts-sync-label");
+  if (instSync) instSync.innerHTML = html;
+  if (accSync) accSync.innerHTML = html;
+}
+
+function renderPages() {
   const dash = state.dashboard;
   if (!dash) return;
   syncProviderFilterPills();
-  renderCDTCards(dash.cdt_cards || [], dash.scheduler);
+  syncLastRunLabels(dash.scheduler, dash.cdt_cards || []);
   renderInstancesTable(dash.instances || []);
-}
-
-function renderCDTCards(cards, scheduler) {
-  const grid = $("#cdt-grid");
-  const filtered = cards.filter(matchesProviderFilter);
-  if (!cards.length) {
-    $("#cdt-count-label").textContent = "";
-  } else if (state.providerFilter === "all") {
-    $("#cdt-count-label").textContent = `${cards.length} 个账号`;
-  } else {
-    $("#cdt-count-label").textContent = `${filtered.length} / ${cards.length} 个账号`;
-  }
-
-  const syncEl = $("#cdt-sync-label");
-  const syncAt = scheduler?.last_run_at || cards[0]?.updated_at || "";
-  syncEl.innerHTML = syncAt ? `${ICONS.clock}<span>上次巡检 ${esc(fmtTime(syncAt))}</span>` : "";
-
-  if (!cards.length) {
-    grid.innerHTML = `<p class="muted-text">尚未配置云账号，请先在右上角「账号」中添加。</p>`;
-    return;
-  }
-  if (!filtered.length) {
-    grid.innerHTML = `<p class="muted-text">当前筛选条件下暂无云流量账号。</p>`;
-    return;
-  }
-
-  grid.innerHTML = filtered.map((card) => {
-    const isGCP = normalizeProvider(card.provider) === "gcp";
-    const details = card.details || [];
-    const chips = details.length
-      ? details.map((d) => `<span class="region-chip mono">${esc(d.business_region_id)} ${fmtGB(d.traffic_gb)}G</span>`).join("")
-      : `<span class="muted-text">无明细</span>`;
-
-    let bodyHTML;
-    if (isGCP) {
-      const quotaGB = Number(card.overseas_quota_gb || 200);
-      const regionRows = details.length
-        ? details.map((d) => {
-            const pct = quotaGB > 0 ? Math.min(100, (d.traffic_gb / quotaGB) * 100) : 0;
-            const cls = pct >= 95 ? "is-danger" : pct >= 80 ? "is-warn" : "";
-            return `
-              <div class="gcp-region-item">
-                <div class="pool-head">
-                  <span class="mono">${esc(d.business_region_id)}</span>
-                  <span class="tabular">${fmtGB(d.traffic_gb)} / ${fmtGB(quotaGB)} GB</span>
-                </div>
-                <div class="meter-track"><div class="meter-fill ${cls}" style="width:${pct.toFixed(1)}%"></div></div>
-              </div>
-            `;
-          }).join("")
-        : `<div class="muted-text">本月暂无地域出站记录</div>`;
-
-      bodyHTML = `
-        <div class="gcp-egress-summary">
-          <div class="pool-item">
-            <div class="pool-head"><span>本月累计出站</span><span class="tabular">单地域参考 ${fmtGB(quotaGB)} GB</span></div>
-            <div class="pool-val tabular">${fmtGB(card.overseas_gb)} <span class="pool-unit">GB</span></div>
-          </div>
-          <div class="gcp-region-list">${regionRows}</div>
-        </div>
-      `;
-    } else {
-      const domPct = card.domestic_quota_gb > 0 ? Math.min(100, (card.domestic_gb / card.domestic_quota_gb) * 100) : 0;
-      const ovsPct = card.overseas_quota_gb > 0 ? Math.min(100, (card.overseas_gb / card.overseas_quota_gb) * 100) : 0;
-      const domCls = domPct >= 95 ? "is-danger" : domPct >= 80 ? "is-warn" : "";
-      const ovsCls = ovsPct >= 95 ? "is-danger" : ovsPct >= 80 ? "is-warn" : "";
-      bodyHTML = `
-        <div class="cdt-pools">
-          <div class="pool-item">
-            <div class="pool-head"><span>境内</span><span class="tabular">${fmtGB(card.domestic_quota_gb)} GB</span></div>
-            <div class="pool-val tabular">${fmtGB(card.domestic_gb)} <span class="pool-unit">GB</span></div>
-            <div class="meter-track"><div class="meter-fill ${domCls}" style="width:${domPct.toFixed(1)}%"></div></div>
-          </div>
-          <div class="pool-item">
-            <div class="pool-head"><span>境外</span><span class="tabular">${fmtGB(card.overseas_quota_gb)} GB</span></div>
-            <div class="pool-val tabular">${fmtGB(card.overseas_gb)} <span class="pool-unit">GB</span></div>
-            <div class="meter-track"><div class="meter-fill ${ovsCls}" style="width:${ovsPct.toFixed(1)}%"></div></div>
-          </div>
-        </div>
-      `;
-    }
-
-    return `
-      <article class="cdt-card" data-fp="${esc(card.key_fingerprint)}">
-        <div class="cdt-card-head">
-          <div class="cdt-card-title">
-            ${ICONS.key}
-            <span class="cdt-card-label">${esc(card.label || card.access_key_masked)}</span>
-            ${providerBadgeHTML(card.provider, "阿里云 CDT")}
-          </div>
-          <span class="muted-text mono">${esc(card.access_key_masked)}</span>
-        </div>
-
-        <div class="cdt-card-body">
-          ${card.last_error ? `<div class="alert alert-danger">${esc(card.last_error)}</div>` : ""}
-          ${bodyHTML}
-        </div>
-
-        <div class="cdt-foot">
-          <details class="region-details">
-            <summary>${ICONS.chevron}<span>地域明细 (${details.length})</span></summary>
-            <div class="region-chips">${chips}</div>
-          </details>
-        </div>
-      </article>
-    `;
-  }).join("");
+  renderAccountsTable(state.accounts || [], dash.cdt_cards || [], dash.instances || []);
 }
 
 function statusDotHTML(status) {
@@ -1348,7 +1293,7 @@ function renderInstancesTable(instances) {
   if (!instances.length) {
     box.innerHTML = `
       <div class="empty-state">
-        <span class="muted-text">暂无受管实例，请先添加账号后点击右上角「添加实例」。</span>
+        <span class="muted-text">暂无受管实例，请先在「账号管理」中添加账号，再点击右上角「添加实例」。</span>
       </div>
     `;
     return;
@@ -1374,24 +1319,27 @@ function renderInstancesTable(instances) {
     const schedText = inst.enable_schedule_control
       ? `${inst.schedule_start}–${inst.schedule_stop}`
       : "";
+    const accName = inst.account_name || "账号";
+    const instTitle = inst.name || inst.instance_id;
+    const flowLabel = formatFlowTypeLabel(inst.last_flow_type) || "--";
 
     return `
       <tr>
         <th scope="row">
           <div class="inst-title-row">
-            <button type="button" class="inst-title-btn" data-detail-id="${inst.id}">
+            <button type="button" class="inst-title-btn" data-detail-id="${inst.id}" title="${esc(instTitle)}">
               ${ICONS.server}
-              <span>${esc(inst.name || inst.instance_id)}</span>
+              <span>${esc(instTitle)}</span>
             </button>
             ${providerBadgeHTML(inst.provider)}
           </div>
           <div class="muted-text mono inst-sub-line">${esc(subParts || inst.instance_id)}</div>
         </th>
         <td data-label="账号">
-          <span>${esc(inst.account_name || "账号")}</span>
-          ${!inst.enabled ? `<div class="muted-text">已禁用</div>` : ""}
+          <span class="cell-truncate" title="${esc(accName)}">${esc(accName)}</span>
+          ${!inst.enabled ? `<div class="muted-text cell-sub-line">已禁用</div>` : ""}
         </td>
-        <td data-label="状态">
+        <td data-label="状态" class="col-status">
           <button type="button" class="status-trigger" data-status-menu="${inst.id}" aria-expanded="false">
             ${statusDotHTML(inst.last_status)}
             ${ICONS.chevronDown}
@@ -1400,17 +1348,18 @@ function renderInstancesTable(instances) {
         </td>
         <td data-label="流量 / 阈值">
           <div class="traffic-cell">
-            <div class="label-row tabular muted-text">
-              <span>${esc(inst.last_flow_type || "--")}</span>
-              <span>${fmtGB(inst.last_traffic_gb)} / ${fmtGB(inst.traffic_threshold_gb)} GB</span>
+            <div class="traffic-meta tabular muted-text">
+              <span class="traffic-meta-label" title="${esc(flowLabel)}">${esc(flowLabel)}</span>
+              <span class="traffic-meta-val">${fmtGB(inst.last_traffic_gb)} / ${fmtGB(inst.traffic_threshold_gb)} GB</span>
             </div>
             <div class="meter-track"><div class="meter-fill ${fillCls}" style="width:${pct.toFixed(1)}%"></div></div>
           </div>
         </td>
-        <td data-label="策略">
-          <span>${esc(modeLabel(inst.automation_mode))}${inst.automation_mode === "full" && schedText ? ` · ${esc(schedText)}` : ""}</span>
+        <td data-label="策略" class="col-policy">
+          <div class="cell-nowrap">${esc(modeLabel(inst.automation_mode))}</div>
+          ${inst.automation_mode === "full" && schedText ? `<div class="muted-text mono cell-sub-line">${esc(schedText)}</div>` : ""}
         </td>
-        <td data-label="操作">
+        <td data-label="操作" class="col-actions">
           <div class="row-actions">
             <button type="button" class="row-link" data-detail-id="${inst.id}">${ICONS.logs}<span>详情</span></button>
             <button type="button" class="row-link" data-action="edit" data-id="${inst.id}">${ICONS.edit}<span>编辑</span></button>
@@ -1450,6 +1399,266 @@ function renderInstancesTable(instances) {
   }
   for (const btn of $$("[data-action]", box)) {
     btn.addEventListener("click", () => handleInstanceRowAction(btn.dataset.action, Number(btn.dataset.id)));
+  }
+}
+
+function renderAccountsTable(accounts, cdtCards, instances) {
+  const box = $("#accounts-container");
+  if (!box) return;
+  const filtered = accounts.filter(matchesProviderFilter);
+  const countEl = $("#accounts-count-label");
+  if (countEl) {
+    if (!accounts.length) {
+      countEl.textContent = "";
+    } else if (state.providerFilter === "all") {
+      countEl.textContent = `${accounts.length} 个账号`;
+    } else {
+      countEl.textContent = `${filtered.length} / ${accounts.length} 个账号`;
+    }
+  }
+
+  if (!accounts.length) {
+    box.innerHTML = `
+      <div class="empty-state">
+        <span class="muted-text">暂无云账号，请点击右上角「添加账号」。</span>
+      </div>
+    `;
+    return;
+  }
+  if (!filtered.length) {
+    box.innerHTML = `
+      <div class="empty-state">
+        <span class="muted-text">当前筛选条件下暂无云账号。</span>
+      </div>
+    `;
+    return;
+  }
+
+  const cdtByFp = new Map(cdtCards.map((c) => [c.key_fingerprint, c]));
+  const instCountByAccId = new Map();
+  for (const inst of instances) {
+    if (inst.account_id) {
+      instCountByAccId.set(inst.account_id, (instCountByAccId.get(inst.account_id) || 0) + 1);
+    }
+  }
+
+  const rows = filtered.map((acc) => {
+    const isGCP = normalizeProvider(acc.provider) === "gcp";
+    const cdt = cdtByFp.get(acc.key_fingerprint) || null;
+    const details = cdt?.details || [];
+    const instCount = instCountByAccId.get(acc.id) || 0;
+    const credSub = isGCP ? (acc.project_id || acc.access_key_masked) : acc.access_key_masked;
+    const credTitle = isGCP && acc.client_email ? `${credSub} (${acc.client_email})` : credSub;
+
+    let statusHTML;
+    if (!acc.enabled) {
+      statusHTML = `<span class="status-dot is-stopped">已停用</span>`;
+    } else if (cdt?.last_error) {
+      statusHTML = `
+        <span class="status-dot is-error">巡检异常</span>
+        <div class="inst-error-hint cell-truncate" title="${esc(cdt.last_error)}">${esc(cdt.last_error)}</div>
+      `;
+    } else if (cdt) {
+      statusHTML = `<span class="status-dot is-running">正常</span>`;
+    } else {
+      statusHTML = `<span class="status-dot">待巡检</span>`;
+    }
+
+    const chipsHTML = details.length
+      ? details.map((d) => `<span class="region-chip mono">${esc(d.business_region_id)} ${fmtGB(d.traffic_gb)}G</span>`).join("")
+      : "";
+
+    let trafficHTML;
+    if (isGCP) {
+      const quotaGB = Number(cdt?.overseas_quota_gb || acc.gcp_quota_gb || 200);
+      if (details.length === 1) {
+        const reg = details[0];
+        const pct = quotaGB > 0 ? Math.min(100, (reg.traffic_gb / quotaGB) * 100) : 0;
+        const cls = pct >= 95 ? "is-danger" : pct >= 80 ? "is-warn" : "";
+        trafficHTML = `
+          <div class="account-traffic-cell">
+            <div class="account-meter-row">
+              <div class="traffic-meta tabular muted-text">
+                <span class="traffic-meta-label mono">${esc(reg.business_region_id)}</span>
+                <span class="traffic-meta-val">${fmtGB(reg.traffic_gb)} / ${fmtGB(quotaGB)} GB</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill ${cls}" style="width:${pct.toFixed(1)}%"></div></div>
+            </div>
+          </div>
+        `;
+      } else {
+        const peakGB = details.length
+          ? details.reduce((m, d) => Math.max(m, Number(d.traffic_gb || 0)), 0)
+          : Number(cdt?.overseas_gb || 0);
+        const pct = quotaGB > 0 ? Math.min(100, (peakGB / quotaGB) * 100) : 0;
+        const cls = pct >= 95 ? "is-danger" : pct >= 80 ? "is-warn" : "";
+        const valText = cdt
+          ? `${fmtGB(cdt.overseas_gb)} GB · 参考 ${fmtGB(quotaGB)} GB/区`
+          : `-- · 参考 ${fmtGB(quotaGB)} GB/区`;
+        trafficHTML = `
+          <div class="account-traffic-cell">
+            <div class="account-meter-row">
+              <div class="traffic-meta tabular muted-text">
+                <span class="traffic-meta-label">本月出站</span>
+                <span class="traffic-meta-val">${esc(valText)}</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill ${cls}" style="width:${pct.toFixed(1)}%"></div></div>
+            </div>
+            ${details.length > 1 ? `
+              <details class="region-details">
+                <summary>${ICONS.chevron}<span>地域明细 (${details.length})</span></summary>
+                <div class="region-chips">${chipsHTML}</div>
+              </details>
+            ` : ""}
+          </div>
+        `;
+      }
+    } else {
+      const domQuota = Number(cdt?.domestic_quota_gb || acc.domestic_quota_gb || 20);
+      const ovsQuota = Number(cdt?.overseas_quota_gb || acc.overseas_quota_gb || 180);
+      const domGB = cdt ? Number(cdt.domestic_gb || 0) : 0;
+      const ovsGB = cdt ? Number(cdt.overseas_gb || 0) : 0;
+      const domPct = domQuota > 0 ? Math.min(100, (domGB / domQuota) * 100) : 0;
+      const ovsPct = ovsQuota > 0 ? Math.min(100, (ovsGB / ovsQuota) * 100) : 0;
+      const domCls = domPct >= 95 ? "is-danger" : domPct >= 80 ? "is-warn" : "";
+      const ovsCls = ovsPct >= 95 ? "is-danger" : ovsPct >= 80 ? "is-warn" : "";
+
+      trafficHTML = `
+        <div class="account-traffic-cell">
+          <div class="account-meter-list">
+            <div class="account-meter-row">
+              <div class="traffic-meta tabular muted-text">
+                <span class="traffic-meta-label">境内</span>
+                <span class="traffic-meta-val">${cdt ? fmtGB(domGB) : "--"} / ${fmtGB(domQuota)} GB</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill ${domCls}" style="width:${domPct.toFixed(1)}%"></div></div>
+            </div>
+            <div class="account-meter-row">
+              <div class="traffic-meta tabular muted-text">
+                <span class="traffic-meta-label">境外</span>
+                <span class="traffic-meta-val">${cdt ? fmtGB(ovsGB) : "--"} / ${fmtGB(ovsQuota)} GB</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill ${ovsCls}" style="width:${ovsPct.toFixed(1)}%"></div></div>
+            </div>
+          </div>
+          ${details.length ? `
+            <details class="region-details">
+              <summary>${ICONS.chevron}<span>地域明细 (${details.length})</span></summary>
+              <div class="region-chips">${chipsHTML}</div>
+            </details>
+          ` : ""}
+        </div>
+      `;
+    }
+
+    return `
+      <tr>
+        <th scope="row">
+          <div class="inst-title-row">
+            <span class="acc-title-label">
+              ${ICONS.key}
+              <span class="cell-truncate" title="${esc(acc.name)}">${esc(acc.name)}</span>
+            </span>
+            ${providerBadgeHTML(acc.provider)}
+          </div>
+          <div class="muted-text mono inst-sub-line" title="${esc(credTitle)}">${esc(credSub)}</div>
+        </th>
+        <td data-label="状态" class="col-status">${statusHTML}</td>
+        <td data-label="当月流量 / 参考配额">${trafficHTML}</td>
+        <td data-label="关联实例" class="col-count tabular">${instCount} 台</td>
+        <td data-label="操作" class="col-actions">
+          <div class="row-actions">
+            <button type="button" class="row-link" data-acc-test="${acc.id}">${ICONS.test}<span>测试</span></button>
+            <button type="button" class="row-link" data-acc-edit="${acc.id}">${ICONS.edit}<span>编辑</span></button>
+            <button type="button" class="row-link row-icon-only row-link-danger" data-acc-del="${acc.id}" aria-label="删除账号" title="删除账号">${ICONS.trash}</button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join("");
+
+  box.innerHTML = `
+    <div tabindex="0" role="region" aria-label="云账号列表" class="table-wrapper">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>账号</th>
+            <th>状态</th>
+            <th>当月流量 / 参考配额</th>
+            <th>关联实例</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  `;
+
+  for (const btn of $$("[data-acc-test]", box)) {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        const r = await apiFetch(`/api/accounts/${btn.dataset.accTest}/test`, { method: "POST" });
+        const acc = state.accounts.find((x) => x.id === Number(btn.dataset.accTest));
+        const isGCP = normalizeProvider(r.provider || acc?.provider) === "gcp";
+        if (isGCP) {
+          const proj = r.project_id || acc?.project_id || acc?.access_key_masked || r.name;
+          showToast(`项目 ${proj} · 已发现 ${r.instance_count ?? 0} 台实例 · 本月出站 ${fmtGB(r.overseas_gb ?? r.total_gb ?? 0)} GB`, "success");
+        } else {
+          showToast(`${r.name}：境内 ${fmtGB(r.domestic_gb)} GB / 境外 ${fmtGB(r.overseas_gb)} GB`, "success");
+        }
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  for (const btn of $$("[data-acc-edit]", box)) {
+    btn.addEventListener("click", () => {
+      const acc = state.accounts.find((x) => x.id === Number(btn.dataset.accEdit));
+      if (acc) openAccountDialog(acc);
+    });
+  }
+
+  for (const btn of $$("[data-acc-del]", box)) {
+    btn.addEventListener("click", async () => {
+      const acc = state.accounts.find((x) => x.id === Number(btn.dataset.accDel));
+      const isGCP = normalizeProvider(acc?.provider) === "gcp";
+      const res = await openActionConfirmModal({
+        title: "确认删除账号",
+        desc: isGCP
+          ? "将从本面板移除该 Google Cloud 账号及加密保存的 Service Account 凭证（若仍有关联实例需先解除）。"
+          : "将从本面板移除该阿里云账号及加密保存的 AccessKey 凭证（若仍有关联实例需先解除）。",
+        summaryRows: acc
+          ? (isGCP
+              ? [
+                  ["账号名称", acc.name],
+                  ["Project ID", acc.project_id || acc.access_key_masked, true],
+                  ["参考配额", `单地域 ${fmtGB(acc.gcp_quota_gb || 200)} GB/月`],
+                ]
+              : [
+                  ["账号名称", acc.name],
+                  ["AccessKey", acc.access_key_masked, true],
+                  ["CDT 配额", `境内 ${fmtGB(acc.domestic_quota_gb)} GB / 境外 ${fmtGB(acc.overseas_quota_gb)} GB`],
+                ])
+          : [["账号 ID", `#${btn.dataset.accDel}`, true]],
+        warningText: isGCP
+          ? "此操作仅清理本面板保存的账号信息，不会影响 Google Cloud 项目或 Service Account 本身；如仍有实例绑定此账号将被拒绝删除。"
+          : "此操作仅清理本面板保存的账号信息，不会影响阿里云账户本身；如仍有实例绑定此账号将被拒绝删除。",
+        confirmLabel: "确认删除",
+        danger: true,
+      });
+      if (!res.confirmed) return;
+      try {
+        await apiFetch(`/api/accounts/${btn.dataset.accDel}`, { method: "DELETE" });
+        showToast("已删除账号", "success");
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
   }
 }
 
@@ -1667,7 +1876,7 @@ async function runConfirmedInstanceAction(action, inst) {
       await apiFetch(`/api/instances/${inst.id}`, { method: "DELETE" });
       showToast("已删除实例", "success");
       if (!$("#detail-view").hidden && state.activeInstanceId === inst.id) {
-        showDashboardView(true);
+        showInstancesView(true);
       }
       await refreshAll();
     }
@@ -1688,12 +1897,15 @@ async function openInstanceDetail(id, pushHash = true) {
     state.detailInstanceCache = null;
     state.detailIPOverrides.clear();
   }
+  state.currentView = "detail";
   state.activeInstanceId = id;
   if (pushHash) {
     history.pushState(null, "", `#instance/${id}`);
   }
-  $("#dashboard-view").hidden = true;
+  $("#instances-view").hidden = true;
+  $("#accounts-view").hidden = true;
   $("#detail-view").hidden = false;
+  syncTopbarNav("detail");
   await refreshDetailView(id);
 }
 
@@ -1732,7 +1944,7 @@ function renderDetailMetaList(inst, cdt) {
   if (isGCP) {
     const egressText = cdt
       ? `项目本月出站 ${fmtGB(cdt.overseas_gb)} GB`
-      : `${inst.last_flow_type || "--"} ${fmtGB(inst.last_traffic_gb)} GB`;
+      : `${formatFlowTypeLabel(inst.last_flow_type) || "--"} ${fmtGB(inst.last_traffic_gb)} GB`;
     metaList.innerHTML = `
       <dt>实例名称</dt><dd class="mono">${esc(inst.instance_id)}</dd>
       <dt>可用区 Zone</dt><dd class="mono">${esc(inst.zone || inst.region_id)}</dd>
@@ -1748,7 +1960,7 @@ function renderDetailMetaList(inst, cdt) {
   } else {
     const cdtText = cdt
       ? `境内 ${fmtGB(cdt.domestic_gb)} GB / 境外 ${fmtGB(cdt.overseas_gb)} GB`
-      : `${inst.last_flow_type || "--"} ${fmtGB(inst.last_traffic_gb)} GB`;
+      : `${formatFlowTypeLabel(inst.last_flow_type) || "--"} ${fmtGB(inst.last_traffic_gb)} GB`;
     metaList.innerHTML = `
       <dt>实例 ID</dt><dd class="mono">${esc(inst.instance_id)}</dd>
       <dt>地域</dt><dd class="mono">${esc(inst.region_id)}</dd>
@@ -1834,7 +2046,7 @@ async function refreshDetailView(id) {
     await refreshInstanceLogs(id);
   } catch (err) {
     showToast(err.message, "error");
-    showDashboardView(true);
+    showInstancesView(true);
   }
 }
 
@@ -1973,107 +2185,14 @@ async function clearGlobalLogs() {
   }
 }
 
-/* ==================== 弹窗：账号管理 ==================== */
-async function openAccountsDialog() {
-  resetAccountForm();
-  await reloadAccountsInDialog();
-  $("#accounts-dialog").showModal();
-}
-
-async function reloadAccountsInDialog() {
-  const res = await apiFetch("/api/accounts");
-  state.accounts = res.accounts || [];
-  const box = $("#accounts-list");
-  if (!state.accounts.length) {
-    box.innerHTML = `<div class="muted-text">暂未保存云账号，请在下方添加。</div>`;
-    return;
+/* ==================== 弹窗：新增 / 编辑账号 ==================== */
+function openAccountDialog(acc = null) {
+  if (acc) {
+    fillAccountForm(acc);
+  } else {
+    resetAccountForm();
   }
-  box.innerHTML = state.accounts.map((acc) => {
-    const isGCP = normalizeProvider(acc.provider) === "gcp";
-    const summaryText = isGCP
-      ? `${acc.project_id || acc.access_key_masked} · 单地域参考 ${fmtGB(acc.gcp_quota_gb || 200)}G`
-      : `${acc.access_key_masked} · 境内 ${fmtGB(acc.domestic_quota_gb)}G / 境外 ${fmtGB(acc.overseas_quota_gb)}G`;
-    return `
-      <div class="account-row">
-        <div>
-          <div class="account-row-title">
-            <span class="meta-item">${ICONS.key}<strong>${esc(acc.name)}</strong></span>
-            ${providerBadgeHTML(acc.provider)}
-            ${acc.enabled ? "" : `<span class="muted-text">（已停用）</span>`}
-          </div>
-          <div class="muted-text mono">${esc(summaryText)}</div>
-        </div>
-        <div class="row-actions">
-          <button type="button" class="row-link" data-acc-test="${acc.id}">${ICONS.test}<span>测试</span></button>
-          <button type="button" class="row-link" data-acc-edit="${acc.id}">${ICONS.edit}<span>编辑</span></button>
-          <button type="button" class="row-link row-icon-only row-link-danger" data-acc-del="${acc.id}" aria-label="删除账号" title="删除账号">${ICONS.trash}</button>
-        </div>
-      </div>
-    `;
-  }).join("");
-
-  for (const b of $$("[data-acc-test]", box)) {
-    b.addEventListener("click", async () => {
-      try {
-        const r = await apiFetch(`/api/accounts/${b.dataset.accTest}/test`, { method: "POST" });
-        const acc = state.accounts.find((x) => x.id === Number(b.dataset.accTest));
-        const isGCP = normalizeProvider(r.provider || acc?.provider) === "gcp";
-        if (isGCP) {
-          const proj = r.project_id || acc?.project_id || acc?.access_key_masked || r.name;
-          showToast(`项目 ${proj} · 已发现 ${r.instance_count ?? 0} 台实例 · 本月出站 ${fmtGB(r.overseas_gb ?? r.total_gb ?? 0)} GB`, "success");
-        } else {
-          showToast(`${r.name}：境内 ${fmtGB(r.domestic_gb)} GB / 境外 ${fmtGB(r.overseas_gb)} GB`, "success");
-        }
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-  }
-  for (const b of $$("[data-acc-edit]", box)) {
-    b.addEventListener("click", () => {
-      const acc = state.accounts.find((x) => x.id === Number(b.dataset.accEdit));
-      if (acc) fillAccountForm(acc);
-    });
-  }
-  for (const b of $$("[data-acc-del]", box)) {
-    b.addEventListener("click", async () => {
-      const acc = state.accounts.find((x) => x.id === Number(b.dataset.accDel));
-      const isGCP = normalizeProvider(acc?.provider) === "gcp";
-      const res = await openActionConfirmModal({
-        title: "确认删除账号",
-        desc: isGCP
-          ? "将从本面板移除该 Google Cloud 账号及加密保存的 Service Account 凭证（若仍有关联实例需先解除）。"
-          : "将从本面板移除该阿里云账号及加密保存的 AccessKey 凭证（若仍有关联实例需先解除）。",
-        summaryRows: acc
-          ? (isGCP
-              ? [
-                  ["账号名称", acc.name],
-                  ["Project ID", acc.project_id || acc.access_key_masked, true],
-                  ["参考配额", `单地域 ${fmtGB(acc.gcp_quota_gb || 200)} GB/月`],
-                ]
-              : [
-                  ["账号名称", acc.name],
-                  ["AccessKey", acc.access_key_masked, true],
-                  ["CDT 配额", `境内 ${fmtGB(acc.domestic_quota_gb)} GB / 境外 ${fmtGB(acc.overseas_quota_gb)} GB`],
-                ])
-          : [["账号 ID", `#${b.dataset.accDel}`, true]],
-        warningText: isGCP
-          ? "此操作仅清理本面板保存的账号信息，不会影响 Google Cloud 项目或 Service Account 本身；如仍有实例绑定此账号将被拒绝删除。"
-          : "此操作仅清理本面板保存的账号信息，不会影响阿里云账户本身；如仍有实例绑定此账号将被拒绝删除。",
-        confirmLabel: "确认删除",
-        danger: true,
-      });
-      if (!res.confirmed) return;
-      try {
-        await apiFetch(`/api/accounts/${b.dataset.accDel}`, { method: "DELETE" });
-        showToast("已删除账号", "success");
-        await reloadAccountsInDialog();
-        await refreshAll();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-  }
+  $("#account-dialog").showModal();
 }
 
 function setAccountFormProvider(provider, locked = false) {
@@ -2106,7 +2225,7 @@ function setAccountFormProvider(provider, locked = false) {
   $("#acc-secret-req").hidden = isEditing;
   $("#acc-gcp-json-req").hidden = isEditing;
   if (!isEditing) {
-    $("#account-form-title").textContent = isGCP ? "新增 Google Cloud 账号" : "新增阿里云账号";
+    $("#account-dialog-title").textContent = isGCP ? "新增 Google Cloud 账号" : "新增阿里云账号";
   }
   $("#account-form-msg").hidden = true;
 }
@@ -2114,7 +2233,6 @@ function setAccountFormProvider(provider, locked = false) {
 function resetAccountForm() {
   $("#account-form").reset();
   $("#acc-id").value = "";
-  $("#btn-account-reset").hidden = true;
   $("#account-form-msg").hidden = true;
   $("#acc-dom-quota").value = "20";
   $("#acc-ovs-quota").value = "180";
@@ -2129,8 +2247,7 @@ function fillAccountForm(acc) {
   $("#acc-id").value = acc.id;
   $("#acc-name").value = acc.name;
   $("#acc-enabled").checked = Boolean(acc.enabled);
-  $("#account-form-title").textContent = `编辑：${acc.name}`;
-  $("#btn-account-reset").hidden = false;
+  $("#account-dialog-title").textContent = `编辑：${acc.name}`;
 
   if (isGCP) {
     $("#acc-gcp-json").value = "";
@@ -2319,8 +2436,9 @@ async function discoverInstancesForForm(accountId) {
 
 function openInstanceDialog(inst) {
   if (!state.accounts.length) {
-    showToast("请先在「账号」中添加至少一个云账号", "error");
-    openAccountsDialog();
+    showToast("请先在「账号管理」中添加至少一个云账号", "error");
+    showAccountsView(true);
+    openAccountDialog(null);
     return;
   }
 
@@ -2557,8 +2675,16 @@ function bindEvents() {
     }
   });
 
-  $("#brand-home-btn").addEventListener("click", () => showDashboardView(true));
-  $("#btn-back-dashboard").addEventListener("click", () => showDashboardView(true));
+  $("#brand-home-btn").addEventListener("click", () => showInstancesView(true));
+  $("#btn-back-dashboard").addEventListener("click", () => showInstancesView(true));
+  $("#nav-instances").addEventListener("click", (e) => {
+    e.preventDefault();
+    showInstancesView(true);
+  });
+  $("#nav-accounts").addEventListener("click", (e) => {
+    e.preventDefault();
+    showAccountsView(true);
+  });
   $("#btn-toggle-ip-mask")?.addEventListener("click", toggleGlobalIPMask);
   $("#btn-logout").addEventListener("click", async () => {
     await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
@@ -2583,17 +2709,17 @@ function bindEvents() {
       btn.setAttribute("aria-label", "立即巡检");
     }
   });
-  $("#btn-open-accounts").addEventListener("click", openAccountsDialog);
   $("#btn-open-settings").addEventListener("click", openSettingsDialog);
   $("#btn-open-global-logs").addEventListener("click", openGlobalLogsDialog);
   $("#btn-add-instance").addEventListener("click", () => openInstanceDialog(null));
+  $("#btn-add-account").addEventListener("click", () => openAccountDialog(null));
 
   for (const pill of $$("[data-provider-filter]")) {
     pill.addEventListener("click", () => {
       const next = pill.dataset.providerFilter || "all";
       if (state.providerFilter === next) return;
       state.providerFilter = next;
-      renderDashboard();
+      renderPages();
     });
   }
 
@@ -2670,7 +2796,6 @@ function bindEvents() {
     reader.readAsText(file);
   });
 
-  $("#btn-account-reset").addEventListener("click", resetAccountForm);
   $("#btn-test-account-draft").addEventListener("click", async () => {
     const msgBox = $("#account-form-msg");
     msgBox.hidden = true;
@@ -2752,8 +2877,8 @@ function bindEvents() {
         await apiFetch("/api/accounts", { method: "POST", body: JSON.stringify(payload) });
         showToast("账号已添加并完成巡检", "success");
       }
+      $("#account-dialog").close("saved");
       resetAccountForm();
-      await reloadAccountsInDialog();
       await refreshAll();
     } catch (err) {
       msgBox.className = "alert alert-danger";

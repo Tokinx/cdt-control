@@ -384,7 +384,7 @@ func TestGCPExecuteCycleTelemetryScopeFuseAndSchedule(t *testing.T) {
 	}
 	wantFusedMonth := gcp.PacificMonthStart(time.Now()).Format("2006-01")
 	if gotRegion.LastStatus != "Running" || gotRegion.LastTrafficGB != 70 ||
-		gotRegion.LastFlowType != "GCP 标准层·区域" ||
+		gotRegion.LastFlowType != "标准层·区域" ||
 		gotRegion.CloudNumericID != "1001" || gotRegion.NetworkTier != "STANDARD" ||
 		gotRegion.LastSpec != "2C4.0G · e2-medium" || gotRegion.FusedMonth != wantFusedMonth {
 		t.Fatalf("unexpected vm-region state: %+v", gotRegion)
@@ -395,7 +395,7 @@ func TestGCPExecuteCycleTelemetryScopeFuseAndSchedule(t *testing.T) {
 		t.Fatal(err)
 	}
 	if gotSingle.LastStatus != "Running" || gotSingle.LastTrafficGB != 10 ||
-		gotSingle.LastFlowType != "GCP 单机出站" ||
+		gotSingle.LastFlowType != "单机出站" ||
 		gotSingle.CloudNumericID != "1002" || gotSingle.NetworkTier != "PREMIUM" ||
 		gotSingle.LastSpec != "2C8.0G · n2-standard-2" {
 		t.Fatalf("unexpected vm-instance state: %+v", gotSingle)

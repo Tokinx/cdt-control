@@ -82,7 +82,7 @@ func main() {
 	}
 
 	go func() {
-		slog.Info("ECS CDT 管理面板已启动", "port", cfg.Port, "data_dir", cfg.DataDir, "username", cfg.PanelUsername)
+		slog.Info("CDT Control 已启动", "port", cfg.Port, "data_dir", cfg.DataDir, "username", cfg.PanelUsername)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("http server error", "err", err)
 			stop()

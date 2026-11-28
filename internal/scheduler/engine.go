@@ -863,11 +863,11 @@ func (e *Engine) evaluateInstance(
 func gcpFlowTypeLabel(tier string) string {
 	switch strings.ToUpper(strings.TrimSpace(tier)) {
 	case "STANDARD":
-		return "GCP 标准层·区域"
+		return "标准层·区域"
 	case "PREMIUM":
-		return "GCP 高级层·区域"
+		return "高级层·区域"
 	default:
-		return "GCP 区域出站"
+		return "区域出站"
 	}
 }
 
@@ -926,7 +926,7 @@ func (e *Engine) evaluateGCPInstance(
 	trafficGB := inst.LastTrafficGB
 	var flowType string
 	if inst.TrafficScope == "instance" {
-		flowType = "GCP 单机出站"
+		flowType = "单机出站"
 		if egressSummary != nil && numericID != "" {
 			trafficGB = float64(egressSummary.ByInstanceBytes[numericID]) / bytesPerGiB
 		}

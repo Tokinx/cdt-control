@@ -1395,7 +1395,7 @@ func (s *Server) handleTestNotifications(w http.ResponseWriter, r *http.Request)
 	defer cancel()
 	err := s.notifier.Dispatch(ctx, notify.Event{
 		Type:  "test",
-		Title: "ECS CDT 面板测试通知",
+		Title: "CDT Control 测试通知",
 		Body:  fmt.Sprintf("通知通道配置正常（发送时间 %s）", time.Now().Format("15:04:05")),
 	})
 	if err != nil {
