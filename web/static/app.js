@@ -7,7 +7,6 @@ const state = {
   currentView: "instances",
   accountFormProvider: "aliyun",
   activeInstanceId: null,
-  ipMasked: true,
   detailInstanceCache: null,
   detailIPOverrides: new Map(),
   detailLogTab: "realtime",
@@ -155,49 +154,14 @@ function maskIPList(raw) {
     .join(", ");
 }
 
-function formatIP(raw, revealed = !state.ipMasked) {
+function formatIP(raw, revealed = false) {
   const str = String(raw ?? "").trim();
   if (!str) return "";
   return revealed ? str : maskIPList(str);
 }
 
 function isDetailIPRevealed(field) {
-  if (state.detailIPOverrides.has(field)) {
-    return state.detailIPOverrides.get(field);
-  }
-  return !state.ipMasked;
-}
-
-function syncGlobalIPMaskButton() {
-  const btn = $("#btn-toggle-ip-mask");
-  if (!btn) return;
-  const revealed = !state.ipMasked;
-  btn.setAttribute("aria-pressed", String(revealed));
-  btn.setAttribute("aria-label", revealed ? "隐藏完整 IP" : "显示完整 IP");
-  btn.title = revealed ? "已显示完整 IP（点击脱敏）" : "IP 已脱敏（点击显示完整 IP）";
-  const hiddenIcon = $("#ip-mask-icon-hidden");
-  const shownIcon = $("#ip-mask-icon-shown");
-  if (hiddenIcon) hiddenIcon.hidden = revealed;
-  if (shownIcon) shownIcon.hidden = !revealed;
-}
-
-function toggleGlobalIPMask() {
-  state.ipMasked = !state.ipMasked;
-  state.detailIPOverrides.clear();
-  syncGlobalIPMaskButton();
-
-  if (state.dashboard) {
-    renderPages();
-  }
-  if (state.activeInstanceId && state.detailInstanceCache) {
-    renderDetailMetaList(state.detailInstanceCache.instance, state.detailInstanceCache.cdt);
-  }
-  if ($("#instance-dialog")?.open && !$("#inst-id").value && state.discoveredInstances.length) {
-    const accId = Number(state.selects.instAccount?.getValue() || 0);
-    if (accId) {
-      state.selects.instDiscover.setOptions(buildDiscoverOptions(accId, state.discoveredInstances), true);
-    }
-  }
+  return Boolean(state.detailIPOverrides.get(field));
 }
 
 function showToast(msg, kind = "info") {
@@ -1137,10 +1101,8 @@ function openActionConfirmModal({
 function setLoggedOut() {
   state.authenticated = false;
   state.dashboard = null;
-  state.ipMasked = true;
   state.detailInstanceCache = null;
   state.detailIPOverrides.clear();
-  syncGlobalIPMaskButton();
   $("#app-shell").hidden = true;
   $("#login-view").hidden = false;
   $("#login-username")?.focus();
@@ -1335,17 +1297,21 @@ function renderInstancesTable(instances) {
           <div class="muted-text mono inst-sub-line">${esc(subParts || inst.instance_id)}</div>
         </th>
         <td data-label="账号">
-          <span class="cell-truncate" title="${esc(accName)}">${esc(accName)}</span>
-          ${!inst.enabled ? `<div class="muted-text cell-sub-line">已禁用</div>` : ""}
+          <div class="cell-value">
+            <span class="cell-truncate" title="${esc(accName)}">${esc(accName)}</span>
+            ${!inst.enabled ? `<div class="muted-text cell-sub-line">已禁用</div>` : ""}
+          </div>
         </td>
         <td data-label="状态" class="col-status">
-          <button type="button" class="status-trigger" data-status-menu="${inst.id}" aria-expanded="false">
-            ${statusDotHTML(inst.last_status)}
-            ${ICONS.chevronDown}
-          </button>
-          ${inst.last_error ? `<div class="inst-error-hint">异常（点详情查看）</div>` : ""}
+          <div class="cell-value">
+            <button type="button" class="status-trigger" data-status-menu="${inst.id}" aria-expanded="false">
+              ${statusDotHTML(inst.last_status)}
+              ${ICONS.chevronDown}
+            </button>
+            ${inst.last_error ? `<div class="inst-error-hint">异常（点详情查看）</div>` : ""}
+          </div>
         </td>
-        <td data-label="流量 / 阈值">
+        <td data-label="流量 / 阈值" class="col-traffic">
           <div class="traffic-cell">
             <div class="traffic-meta tabular muted-text">
               <span class="traffic-meta-label" title="${esc(flowLabel)}">${esc(flowLabel)}</span>
@@ -1355,8 +1321,10 @@ function renderInstancesTable(instances) {
           </div>
         </td>
         <td data-label="策略" class="col-policy">
-          <div class="cell-nowrap">${esc(modeLabel(inst.automation_mode))}</div>
-          ${inst.automation_mode === "full" && schedText ? `<div class="muted-text mono cell-sub-line">${esc(schedText)}</div>` : ""}
+          <div class="cell-value">
+            <div class="cell-nowrap">${esc(modeLabel(inst.automation_mode))}</div>
+            ${inst.automation_mode === "full" && schedText ? `<div class="muted-text mono cell-sub-line">${esc(schedText)}</div>` : ""}
+          </div>
         </td>
         <td data-label="操作" class="col-actions">
           <div class="row-actions">
@@ -1573,8 +1541,8 @@ function renderAccountsTable(accounts, cdtCards, instances) {
           </div>
           <div class="muted-text mono inst-sub-line" title="${esc(credTitle)}">${esc(credSub)}</div>
         </th>
-        <td data-label="状态" class="col-status">${statusHTML}</td>
-        <td data-label="当月流量 / 参考配额">${trafficHTML}</td>
+        <td data-label="状态" class="col-status"><div class="cell-value">${statusHTML}</div></td>
+        <td data-label="当月流量" class="col-traffic">${trafficHTML}</td>
         <td data-label="关联实例" class="col-count tabular">${instCount} 台</td>
         <td data-label="操作" class="col-actions">
           <div class="row-actions">
@@ -2707,7 +2675,6 @@ function bindEvents() {
     e.preventDefault();
     showAccountsView(true);
   });
-  $("#btn-toggle-ip-mask")?.addEventListener("click", toggleGlobalIPMask);
   $("#btn-logout").addEventListener("click", async () => {
     await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
     setLoggedOut();
@@ -3082,7 +3049,6 @@ async function boot() {
   initCustomSelects();
   initFormValidation();
   bindEvents();
-  syncGlobalIPMaskButton();
 
   setInterval(() => {
     if (state.authenticated && document.visibilityState === "visible") {
