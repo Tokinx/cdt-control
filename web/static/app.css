@@ -1499,6 +1499,29 @@
     min-inline-size: 0;
   }
 
+  .account-region-more {
+    font-size: var(--text-xs);
+    color: var(--ink-muted);
+  }
+
+  .account-region-more summary {
+    cursor: pointer;
+    user-select: none;
+    list-style: none;
+  }
+
+  .account-region-more summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .account-region-more summary:hover {
+    color: var(--ink);
+  }
+
+  .account-region-more[open] .account-meter-list {
+    margin-block-start: var(--space-8);
+  }
+
   .meta-item {
     display: inline-flex;
     align-items: center;

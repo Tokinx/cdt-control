@@ -1441,6 +1441,21 @@ function renderAccountsTable(accounts, cdtCards, instances) {
     }
   }
 
+  const renderMeterRow = (label, valText, pct, { mono = false, title = "" } = {}) => {
+    const clamped = Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0;
+    const cls = clamped >= 95 ? "is-danger" : clamped >= 80 ? "is-warn" : "";
+    const titleAttr = title ? ` title="${esc(title)}"` : "";
+    return `
+      <div class="account-meter-row">
+        <div class="traffic-meta tabular muted-text">
+          <span class="traffic-meta-label${mono ? " mono" : ""}"${titleAttr}>${esc(label)}</span>
+          <span class="traffic-meta-val">${esc(valText)}</span>
+        </div>
+        <div class="meter-track"><div class="meter-fill ${cls}" style="width:${clamped.toFixed(1)}%"></div></div>
+      </div>
+    `;
+  };
+
   const rows = filtered.map((acc) => {
     const isGCP = normalizeProvider(acc.provider) === "gcp";
     const cdt = cdtByFp.get(acc.key_fingerprint) || null;
@@ -1470,39 +1485,61 @@ function renderAccountsTable(accounts, cdtCards, instances) {
     let trafficHTML;
     if (isGCP) {
       const quotaGB = Number(cdt?.overseas_quota_gb || acc.gcp_quota_gb || 200);
-      if (details.length === 1) {
-        const reg = details[0];
-        const pct = quotaGB > 0 ? Math.min(100, (reg.traffic_gb / quotaGB) * 100) : 0;
-        const cls = pct >= 95 ? "is-danger" : pct >= 80 ? "is-warn" : "";
+      const activeRegions = [...details]
+        .filter((d) => d && d.business_region_id)
+        .sort((a, b) => {
+          const diff = Number(b.traffic_gb || 0) - Number(a.traffic_gb || 0);
+          if (diff !== 0) return diff;
+          return String(a.business_region_id).localeCompare(String(b.business_region_id));
+        });
+
+      if (!cdt) {
         trafficHTML = `
           <div class="account-traffic-cell">
-            <div class="account-meter-row">
-              <div class="traffic-meta tabular muted-text">
-                <span class="traffic-meta-label mono">${esc(reg.business_region_id)}</span>
-                <span class="traffic-meta-val">${fmtGB(reg.traffic_gb)} / ${fmtGB(quotaGB)} GB</span>
-              </div>
-              <div class="meter-track"><div class="meter-fill ${cls}" style="width:${pct.toFixed(1)}%"></div></div>
-            </div>
+            ${renderMeterRow("待巡检", `-- · 参考 ${fmtGB(quotaGB)} GB/区`, 0)}
+          </div>
+        `;
+      } else if (activeRegions.length === 0) {
+        trafficHTML = `
+          <div class="account-traffic-cell">
+            ${renderMeterRow("暂无活跃区域", `0.00 / ${fmtGB(quotaGB)} GB`, 0)}
+          </div>
+        `;
+      } else if (activeRegions.length === 1) {
+        const reg = activeRegions[0];
+        const regGB = Number(reg.traffic_gb || 0);
+        const pct = quotaGB > 0 ? (regGB / quotaGB) * 100 : 0;
+        trafficHTML = `
+          <div class="account-traffic-cell">
+            ${renderMeterRow(reg.business_region_id, `${fmtGB(regGB)} / ${fmtGB(quotaGB)} GB`, pct, {
+              mono: true,
+              title: reg.business_region_id,
+            })}
           </div>
         `;
       } else {
-        const peakGB = details.length
-          ? details.reduce((m, d) => Math.max(m, Number(d.traffic_gb || 0)), 0)
-          : Number(cdt?.overseas_gb || 0);
-        const pct = quotaGB > 0 ? Math.min(100, (peakGB / quotaGB) * 100) : 0;
-        const cls = pct >= 95 ? "is-danger" : pct >= 80 ? "is-warn" : "";
-        const valText = cdt
-          ? `${fmtGB(cdt.overseas_gb)} GB · 参考 ${fmtGB(quotaGB)} GB/区`
-          : `-- · 参考 ${fmtGB(quotaGB)} GB/区`;
+        const renderRegion = (reg) => {
+          const regGB = Number(reg.traffic_gb || 0);
+          const pct = quotaGB > 0 ? (regGB / quotaGB) * 100 : 0;
+          return renderMeterRow(reg.business_region_id, `${fmtGB(regGB)} / ${fmtGB(quotaGB)} GB`, pct, {
+            mono: true,
+            title: reg.business_region_id,
+          });
+        };
+        const topHTML = activeRegions.slice(0, 2).map(renderRegion).join("");
+        const restRegions = activeRegions.slice(2);
+        const moreHTML = restRegions.length
+          ? `
+            <details class="account-region-more">
+              <summary>其余 ${restRegions.length} 个活跃区域</summary>
+              <div class="account-meter-list">${restRegions.map(renderRegion).join("")}</div>
+            </details>
+          `
+          : "";
         trafficHTML = `
           <div class="account-traffic-cell">
-            <div class="account-meter-row">
-              <div class="traffic-meta tabular muted-text">
-                <span class="traffic-meta-label">本月出站</span>
-                <span class="traffic-meta-val">${esc(valText)}</span>
-              </div>
-              <div class="meter-track"><div class="meter-fill ${cls}" style="width:${pct.toFixed(1)}%"></div></div>
-            </div>
+            <div class="account-meter-list">${topHTML}</div>
+            ${moreHTML}
           </div>
         `;
       }
@@ -1511,28 +1548,14 @@ function renderAccountsTable(accounts, cdtCards, instances) {
       const ovsQuota = Number(cdt?.overseas_quota_gb || acc.overseas_quota_gb || 180);
       const domGB = cdt ? Number(cdt.domestic_gb || 0) : 0;
       const ovsGB = cdt ? Number(cdt.overseas_gb || 0) : 0;
-      const domPct = domQuota > 0 ? Math.min(100, (domGB / domQuota) * 100) : 0;
-      const ovsPct = ovsQuota > 0 ? Math.min(100, (ovsGB / ovsQuota) * 100) : 0;
-      const domCls = domPct >= 95 ? "is-danger" : domPct >= 80 ? "is-warn" : "";
-      const ovsCls = ovsPct >= 95 ? "is-danger" : ovsPct >= 80 ? "is-warn" : "";
+      const domPct = domQuota > 0 ? (domGB / domQuota) * 100 : 0;
+      const ovsPct = ovsQuota > 0 ? (ovsGB / ovsQuota) * 100 : 0;
 
       trafficHTML = `
         <div class="account-traffic-cell">
           <div class="account-meter-list">
-            <div class="account-meter-row">
-              <div class="traffic-meta tabular muted-text">
-                <span class="traffic-meta-label">境内</span>
-                <span class="traffic-meta-val">${cdt ? fmtGB(domGB) : "--"} / ${fmtGB(domQuota)} GB</span>
-              </div>
-              <div class="meter-track"><div class="meter-fill ${domCls}" style="width:${domPct.toFixed(1)}%"></div></div>
-            </div>
-            <div class="account-meter-row">
-              <div class="traffic-meta tabular muted-text">
-                <span class="traffic-meta-label">境外</span>
-                <span class="traffic-meta-val">${cdt ? fmtGB(ovsGB) : "--"} / ${fmtGB(ovsQuota)} GB</span>
-              </div>
-              <div class="meter-track"><div class="meter-fill ${ovsCls}" style="width:${ovsPct.toFixed(1)}%"></div></div>
-            </div>
+            ${renderMeterRow("境内", `${cdt ? fmtGB(domGB) : "--"} / ${fmtGB(domQuota)} GB`, domPct)}
+            ${renderMeterRow("境外", `${cdt ? fmtGB(ovsGB) : "--"} / ${fmtGB(ovsQuota)} GB`, ovsPct)}
           </div>
         </div>
       `;

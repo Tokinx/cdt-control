@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -474,6 +475,9 @@ func (e *Engine) executeCycle(ctx context.Context) {
 	cdtErrors := make(map[string]error, len(credMap))
 	gcpEgressResults := make(map[string]*gcp.EgressSummary, len(credMap))
 	gcpEgressErrors := make(map[string]error, len(credMap))
+	gcpInstancesByFP := make(map[string][]gcp.InstanceInfo, len(credMap))
+	gcpInstancesErrByFP := make(map[string]error, len(credMap))
+	gcpInstancesFetched := make(map[string]bool, len(credMap))
 	existingLatest, _ := e.store.ListCDTLatest()
 	prevLatestMap := make(map[string]db.CDTLatest, len(existingLatest))
 	for _, item := range existingLatest {
@@ -483,6 +487,11 @@ func (e *Engine) executeCycle(ctx context.Context) {
 	now := time.Now()
 	for fp, target := range credMap {
 		if target.Provider == db.ProviderGCP {
+			gcpList, listErr := e.gcp.AggregatedListInstances(ctx, target.GCPKey)
+			gcpInstancesByFP[fp] = gcpList
+			gcpInstancesErrByFP[fp] = listErr
+			gcpInstancesFetched[fp] = true
+
 			summary, err := e.gcp.FetchMonthlyEgress(ctx, target.GCPKey, now, false)
 			if err != nil {
 				gcpEgressErrors[fp] = err
@@ -501,15 +510,7 @@ func (e *Engine) executeCycle(ctx context.Context) {
 
 			e.clearError("cdt:" + fp)
 			gcpEgressResults[fp] = summary
-			details := make([]aliyun.RegionTraffic, 0, len(summary.Regions))
-			for _, r := range summary.Regions {
-				details = append(details, aliyun.RegionTraffic{
-					BusinessRegionID: r.Region,
-					TrafficBytes:     r.TrafficBytes,
-					TrafficGB:        r.TrafficGB,
-					IsDomestic:       false,
-				})
-			}
+			details := buildGCPRegionDetails(summary, gcpList, listErr)
 			_ = e.store.UpsertCDTLatest(db.CDTLatest{
 				KeyFingerprint:  fp,
 				Provider:        db.ProviderGCP,
@@ -633,7 +634,14 @@ func (e *Engine) executeCycle(ctx context.Context) {
 	// 2b. Group enabled GCP instances by key_fingerprint (1 AggregatedListInstances call per project).
 	for fp, group := range gcpBatches {
 		key := instGCPKeys[group[0].ID]
-		gcpList, err := e.gcp.AggregatedListInstances(ctx, key)
+		var gcpList []gcp.InstanceInfo
+		var err error
+		if gcpInstancesFetched[fp] {
+			gcpList = gcpInstancesByFP[fp]
+			err = gcpInstancesErrByFP[fp]
+		} else {
+			gcpList, err = e.gcp.AggregatedListInstances(ctx, key)
+		}
 		if err != nil {
 			for i := range group {
 				inst := group[i]
@@ -869,6 +877,54 @@ func gcpFlowTypeLabel(tier string) string {
 	default:
 		return "区域出站"
 	}
+}
+
+func buildGCPRegionDetails(summary *gcp.EgressSummary, gcpList []gcp.InstanceInfo, listErr error) []aliyun.RegionTraffic {
+	if summary == nil {
+		return nil
+	}
+	if listErr != nil {
+		details := make([]aliyun.RegionTraffic, 0, len(summary.Regions))
+		for _, r := range summary.Regions {
+			details = append(details, aliyun.RegionTraffic{
+				BusinessRegionID: r.Region,
+				TrafficBytes:     r.TrafficBytes,
+				TrafficGB:        r.TrafficGB,
+				IsDomestic:       false,
+			})
+		}
+		return details
+	}
+
+	activeRegions := make(map[string]struct{})
+	for _, info := range gcpList {
+		region := strings.TrimSpace(info.Region)
+		if region == "" {
+			region = gcp.RegionFromZone(info.Zone)
+		}
+		if region != "" {
+			activeRegions[region] = struct{}{}
+		}
+	}
+
+	const bytesPerGiB = 1024 * 1024 * 1024
+	details := make([]aliyun.RegionTraffic, 0, len(activeRegions))
+	for region := range activeRegions {
+		b := summary.ByRegionBytes[region]
+		details = append(details, aliyun.RegionTraffic{
+			BusinessRegionID: region,
+			TrafficBytes:     b,
+			TrafficGB:        float64(b) / float64(bytesPerGiB),
+			IsDomestic:       false,
+		})
+	}
+	sort.Slice(details, func(i, j int) bool {
+		if details[i].TrafficBytes != details[j].TrafficBytes {
+			return details[i].TrafficBytes > details[j].TrafficBytes
+		}
+		return details[i].BusinessRegionID < details[j].BusinessRegionID
+	})
+	return details
 }
 
 func (e *Engine) evaluateGCPInstance(

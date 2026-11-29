@@ -446,3 +446,174 @@ func TestGCPExecuteCycleTelemetryScopeFuseAndSchedule(t *testing.T) {
 		t.Fatalf("expected fuse/start/notfound audit logs, got sawFuse=%v sawStart=%v sawNotFound=%v", sawFuse, sawStart, sawNotFound)
 	}
 }
+
+func TestGCPExecuteCycleExcludesDeletedRegions(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		aggregatedHits int
+		failAggregated bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/token":
+			_, _ = w.Write([]byte(`{"access_token":"tok-filter","token_type":"Bearer","expires_in":3600}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/projects/proj-filter/aggregated/instances":
+			mu.Lock()
+			aggregatedHits++
+			shouldFail := failAggregated
+			mu.Unlock()
+			if shouldFail {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":{"code":500,"message":"compute unavailable"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"items": {
+					"zones/asia-east1-b": {
+						"instances": [{
+							"id": "2001",
+							"name": "vm-tw",
+							"zone": "https://www.googleapis.com/compute/v1/projects/proj-filter/zones/asia-east1-b",
+							"machineType": "https://www.googleapis.com/compute/v1/projects/proj-filter/zones/asia-east1-b/machineTypes/e2-micro",
+							"status": "RUNNING",
+							"networkInterfaces": [{"networkIP":"10.140.0.2","accessConfigs":[{"natIP":"34.80.1.10","networkTier":"STANDARD"}]}]
+						}]
+					},
+					"zones/europe-west1-b": {
+						"instances": [{
+							"id": "2002",
+							"name": "vm-eu",
+							"zone": "https://www.googleapis.com/compute/v1/projects/proj-filter/zones/europe-west1-b",
+							"machineType": "https://www.googleapis.com/compute/v1/projects/proj-filter/zones/europe-west1-b/machineTypes/e2-micro",
+							"status": "TERMINATED",
+							"networkInterfaces": [{"networkIP":"10.132.0.2","accessConfigs":[{"natIP":"34.76.1.10","networkTier":"STANDARD"}]}]
+						}]
+					},
+					"zones/asia-northeast1-a": {
+						"instances": [{
+							"id": "2003",
+							"name": "vm-jp-zero",
+							"zone": "https://www.googleapis.com/compute/v1/projects/proj-filter/zones/asia-northeast1-a",
+							"machineType": "https://www.googleapis.com/compute/v1/projects/proj-filter/zones/asia-northeast1-a/machineTypes/e2-micro",
+							"status": "RUNNING",
+							"networkInterfaces": [{"networkIP":"10.146.0.2","accessConfigs":[{"natIP":"34.84.1.10","networkTier":"STANDARD"}]}]
+						}]
+					}
+				}
+			}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/monitoring/v3/projects/proj-filter/timeSeries":
+			// 80 GiB in us-west1 (deleted), 20 GiB in asia-east1, 5 GiB in europe-west1.
+			_, _ = w.Write([]byte(`{
+				"timeSeries": [
+					{
+						"resource": {"type":"gce_instance","labels":{"instance_id":"1999","zone":"us-west1-a"}},
+						"points": [{"value":{"int64Value":"85899345920"}}]
+					},
+					{
+						"resource": {"type":"gce_instance","labels":{"instance_id":"2001","zone":"asia-east1-b"}},
+						"points": [{"value":{"int64Value":"21474836480"}}]
+					},
+					{
+						"resource": {"type":"gce_instance","labels":{"instance_id":"2002","zone":"europe-west1-b"}},
+						"points": [{"value":{"int64Value":"5368709120"}}]
+					}
+				]
+			}`))
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cipher := crypto.NewCipher("test-filter-regions-enc-key-0123456")
+	store, err := db.Open(dir, cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	saJSON := makeTestGCPServiceAccountJSON(t, "proj-filter", "bot@proj-filter.iam.gserviceaccount.com", srv.URL+"/token")
+	acc, err := store.CreateAccount(db.AccountInput{
+		Provider:           db.ProviderGCP,
+		Name:               "GCP过滤测试",
+		ServiceAccountJSON: saJSON,
+		GCPQuotaGB:         200,
+		Enabled:            true,
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	_, err = store.CreateInstance(db.InstanceInput{
+		Name:               "TW",
+		AccountID:          &acc.ID,
+		Zone:               "asia-east1-b",
+		InstanceID:         "vm-tw",
+		TrafficScope:       "region",
+		TrafficThresholdGB: 180,
+		AutomationMode:     "paused",
+		Enabled:            true,
+	})
+	if err != nil {
+		t.Fatalf("CreateInstance: %v", err)
+	}
+
+	gcpClient := gcp.NewClient()
+	gcpClient.SetBaseURLs(srv.URL+"/compute/v1", srv.URL+"/monitoring/v3")
+	engine := NewEngine(store, nil, gcpClient, notify.NewSender(store), 60)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Case A: normal run excludes deleted us-west1 and includes active 0-GiB asia-northeast1.
+	engine.RunNowSync(ctx)
+
+	mu.Lock()
+	gotHits := aggregatedHits
+	mu.Unlock()
+	if gotHits != 1 {
+		t.Fatalf("expected 1 AggregatedListInstances call, got %d", gotHits)
+	}
+
+	cards, err := store.ListCDTLatest()
+	if err != nil || len(cards) != 1 {
+		t.Fatalf("expected 1 cdt_latest card, got %+v (err=%v)", cards, err)
+	}
+	details := cards[0].Details
+	if len(details) != 3 {
+		t.Fatalf("expected 3 active regions in details, got %+v", details)
+	}
+	wantOrder := []struct {
+		region string
+		gb     float64
+	}{
+		{"asia-east1", 20},
+		{"europe-west1", 5},
+		{"asia-northeast1", 0},
+	}
+	for i, w := range wantOrder {
+		if details[i].BusinessRegionID != w.region || details[i].TrafficGB != w.gb {
+			t.Fatalf("details[%d] = %+v, want region=%s gb=%v", i, details[i], w.region, w.gb)
+		}
+	}
+
+	// Case B: Compute API failure falls back to summary.Regions (including us-west1).
+	mu.Lock()
+	failAggregated = true
+	mu.Unlock()
+	engine.RunNowSync(ctx)
+
+	cards, err = store.ListCDTLatest()
+	if err != nil || len(cards) != 1 {
+		t.Fatalf("expected 1 cdt_latest card after fallback, got %+v (err=%v)", cards, err)
+	}
+	if len(cards[0].Details) != 3 || cards[0].Details[0].BusinessRegionID != "us-west1" {
+		t.Fatalf("expected fallback details with us-west1 first, got %+v", cards[0].Details)
+	}
+}
