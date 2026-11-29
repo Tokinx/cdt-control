@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -480,6 +481,31 @@ func TestGCPAccountLifecycleAndCredentials(t *testing.T) {
 	}
 	if refreshedInst.KeyFingerprint != rotated.KeyFingerprint {
 		t.Fatalf("instance fingerprint = %q, want %q", refreshedInst.KeyFingerprint, rotated.KeyFingerprint)
+	}
+
+	// Terminal-wrapped SA JSON with raw \n inside string literals must be sanitized before storage
+	wrappedSA := "\uFEFF" + strings.Replace(sa1, "bot@", "bot\n@", 1)
+	if idx := strings.Index(wrappedSA, "PRIVATE KEY-----\\n"); idx > 0 {
+		pos := idx + len("PRIVATE KEY-----\\n") + 12
+		if pos < len(wrappedSA) {
+			wrappedSA = wrappedSA[:pos] + "\r\n" + wrappedSA[pos:]
+		}
+	}
+	accWrapped, err := store.CreateAccount(AccountInput{
+		Provider:           ProviderGCP,
+		Name:               "GCP Wrapped",
+		ServiceAccountJSON: wrappedSA,
+		Enabled:            true,
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount(GCP wrapped): %v", err)
+	}
+	credsWrapped, _, err := store.GetAccountGCPCredentials(accWrapped.ID)
+	if err != nil {
+		t.Fatalf("GetAccountGCPCredentials(wrapped): %v", err)
+	}
+	if credsWrapped.ClientEmail != "bot@my-gcp-proj-1.iam.gserviceaccount.com" || credsWrapped.RawJSON != sa1 {
+		t.Fatalf("expected sanitized RawJSON stored cleanly, got email=%q", credsWrapped.ClientEmail)
 	}
 }
 

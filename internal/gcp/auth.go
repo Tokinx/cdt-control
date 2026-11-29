@@ -64,14 +64,39 @@ type tokenResponse struct {
 }
 
 // ParseServiceAccountJSON parses and validates a GCP service account JSON key string.
+// It tolerates UTF-8 BOM prefixes and accidental raw newlines inside string literals
+// (e.g. from copying terminal-wrapped `cat` output or pasting multi-line PEM keys).
 func ParseServiceAccountJSON(raw string) (ServiceAccountKey, error) {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
 	if trimmed == "" {
 		return ServiceAccountKey{}, errors.New("service account JSON is empty")
 	}
 
+	candidates := []string{
+		trimmed,
+		sanitizeJSONStringNewlines(trimmed, false),
+		sanitizeJSONStringNewlines(trimmed, true),
+	}
+
+	var firstErr error
+	for i, candidate := range candidates {
+		if i > 0 && candidate == trimmed {
+			continue
+		}
+		key, err := parseAndValidateServiceAccountJSON(candidate)
+		if err == nil {
+			return key, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return ServiceAccountKey{}, firstErr
+}
+
+func parseAndValidateServiceAccountJSON(raw string) (ServiceAccountKey, error) {
 	var key ServiceAccountKey
-	if err := json.Unmarshal([]byte(trimmed), &key); err != nil {
+	if err := json.Unmarshal([]byte(raw), &key); err != nil {
 		return ServiceAccountKey{}, fmt.Errorf("invalid service account JSON: %w", err)
 	}
 
@@ -102,6 +127,48 @@ func ParseServiceAccountJSON(raw string) (ServiceAccountKey, error) {
 		key.TokenURI = defaultTokenURI
 	}
 	return key, nil
+}
+
+// sanitizeJSONStringNewlines repairs raw CR/LF bytes inside JSON double-quoted string literals.
+// When escape is false, raw newlines are dropped (rejoining terminal-wrapped lines);
+// when escape is true, raw LF bytes are converted to `\n` escape sequences.
+func sanitizeJSONStringNewlines(raw string, escape bool) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	inString := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if escaped {
+			escaped = false
+			b.WriteByte(c)
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+			b.WriteByte(c)
+		case '"':
+			inString = false
+			b.WriteByte(c)
+		case '\r':
+			// Drop bare CR characters inside string literals.
+		case '\n':
+			if escape {
+				b.WriteString(`\n`)
+			}
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 func parseRSAPrivateKey(pemStr string) (*rsa.PrivateKey, error) {

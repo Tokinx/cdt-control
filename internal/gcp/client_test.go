@@ -152,6 +152,32 @@ func TestParseServiceAccountJSON(t *testing.T) {
 			t.Errorf("case %d: expected error for invalid JSON %s", i, bad)
 		}
 	}
+
+	// Terminal-wrapped JSON with raw \n and \r\n injected mid-base64 & mid-email, plus UTF-8 BOM
+	wrapped := "\uFEFF" + strings.Replace(string(rawJSON), "-----BEGIN PRIVATE KEY-----\\n", "-----BEGIN PRIVATE KEY-----\\n\n", 1)
+	wrapped = strings.Replace(wrapped, "svc@", "svc\r\n@", 1)
+	// Inject another mid-line newline inside the base64 body
+	if idx := strings.Index(wrapped, "MIIE"); idx >= 0 && idx+30 < len(wrapped) {
+		wrapped = wrapped[:idx+20] + "\n" + wrapped[idx+20:]
+	}
+	if parsedWrapped, err := ParseServiceAccountJSON(wrapped); err != nil {
+		t.Fatalf("ParseServiceAccountJSON terminal-wrapped unexpected error: %v", err)
+	} else if parsedWrapped.ClientEmail != "svc@proj-123.iam.gserviceaccount.com" {
+		t.Fatalf("unexpected wrapped ClientEmail: %q", parsedWrapped.ClientEmail)
+	}
+
+	// Literal multi-line PEM block pasted without \n escapes
+	literalMultiline := `{
+  "type": "service_account",
+  "project_id": "proj-literal",
+  "client_email": "svc@proj-literal.iam.gserviceaccount.com",
+  "private_key": "` + pkcs8PEM + `"
+}`
+	if parsedLit, err := ParseServiceAccountJSON(literalMultiline); err != nil {
+		t.Fatalf("ParseServiceAccountJSON literal-multiline unexpected error: %v", err)
+	} else if parsedLit.ProjectID != "proj-literal" {
+		t.Fatalf("unexpected literal ProjectID: %q", parsedLit.ProjectID)
+	}
 }
 
 func TestNewClientConfiguresProxyHTTP2AndTimeout(t *testing.T) {

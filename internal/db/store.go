@@ -261,12 +261,36 @@ func normalizeProvider(p string) (string, error) {
 }
 
 func parseGCPServiceAccountJSON(raw string) (GCPCredentials, error) {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
 	if trimmed == "" {
 		return GCPCredentials{}, errors.New("Service Account JSON 不能为空")
 	}
+
+	candidates := []string{
+		trimmed,
+		sanitizeJSONStringNewlines(trimmed, false),
+		sanitizeJSONStringNewlines(trimmed, true),
+	}
+
+	var firstErr error
+	for i, candidate := range candidates {
+		if i > 0 && candidate == trimmed {
+			continue
+		}
+		creds, err := parseAndValidateGCPServiceAccountJSON(candidate)
+		if err == nil {
+			return creds, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return GCPCredentials{}, firstErr
+}
+
+func parseAndValidateGCPServiceAccountJSON(raw string) (GCPCredentials, error) {
 	var p serviceAccountPayload
-	if err := json.Unmarshal([]byte(trimmed), &p); err != nil {
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
 		return GCPCredentials{}, fmt.Errorf("解析 Service Account JSON 失败: %w", err)
 	}
 	if strings.TrimSpace(p.Type) != "service_account" {
@@ -300,8 +324,46 @@ func parseGCPServiceAccountJSON(raw string) (GCPCredentials, error) {
 		PrivateKey:   p.PrivateKey,
 		PrivateKeyID: strings.TrimSpace(p.PrivateKeyID),
 		TokenURI:     tokenURI,
-		RawJSON:      trimmed,
+		RawJSON:      raw,
 	}, nil
+}
+
+func sanitizeJSONStringNewlines(raw string, escape bool) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	inString := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if escaped {
+			escaped = false
+			b.WriteByte(c)
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+			b.WriteByte(c)
+		case '"':
+			inString = false
+			b.WriteByte(c)
+		case '\r':
+		case '\n':
+			if escape {
+				b.WriteString(`\n`)
+			}
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 func regionFromZone(zone string) string {
